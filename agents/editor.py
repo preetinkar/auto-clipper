@@ -1,0 +1,298 @@
+"""Agent 3 - Editor (Frame-Accurate Trim + 9:16 Face-Track Crop + Word Captions).
+
+Standalone re-render test:
+    python -m agents.editor --workspace work/my-campaign --slug my_campaign
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import cv2
+
+
+def _format_ass_time(seconds: float) -> str:
+    total_cs = int(round(max(0.0, seconds) * 100))
+    cs = total_cs % 100
+    total_s = total_cs // 100
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _escape_ass(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def generate_ass_subtitles(
+    words: list[dict],
+    clip_start: float,
+    clip_end: float,
+    ass_path: Path,
+    watermark_text: str | None = None,
+) -> None:
+    """3-word chunks mein active word yellow highlight ke saath .ass file banata hai."""
+    clip_dur = max(0.5, clip_end - clip_start)
+    clip_words = [
+        {
+            "word": w["word"],
+            "start": max(0.0, float(w["start"]) - clip_start),
+            "end": min(clip_dur, float(w["end"]) - clip_start),
+        }
+        for w in words
+        if float(w["end"]) > clip_start
+        and float(w["start"]) < clip_end
+        and str(w.get("word", "")).strip()
+    ]
+
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,360,1
+Style: Watermark,Arial,36,&H55FFFFFF,&H55FFFFFF,&H66000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,8,40,40,120,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+
+    if watermark_text and watermark_text.strip():
+        wm_clean = _escape_ass(watermark_text.strip())
+        lines.append(
+            f"Dialogue: 1,0:00:00.00,{_format_ass_time(clip_dur)},Watermark,,0,0,0,,{wm_clean}\n"
+        )
+
+    chunk_size = 3
+    for i in range(0, len(clip_words), chunk_size):
+        chunk = clip_words[i : i + chunk_size]
+        for active_idx, active_word in enumerate(chunk):
+            start_str = _format_ass_time(active_word["start"])
+            end_str = _format_ass_time(max(active_word["end"], active_word["start"] + 0.08))
+
+            parts = []
+            for j, w in enumerate(chunk):
+                txt = _escape_ass(w["word"].upper())
+                if j == active_idx:
+                    # Yellow active highlight (&H0000FFFF in ASS BGR)
+                    parts.append(f"{{\\c&H0000FFFF&}}{txt}{{\\c&H00FFFFFF&}}")
+                else:
+                    parts.append(txt)
+
+            lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{' '.join(parts)}\n")
+
+    ass_path.write_text("".join(lines), encoding="utf-8")
+
+
+def _compute_9x16_box(width: int, height: int) -> tuple[int, int, int]:
+    """Horizontal aur already-vertical dono videos ke liye exact 9:16 crop dimensions."""
+    target_ratio = 9.0 / 16.0
+    if (width / height) >= target_ratio:
+        crop_h = height - (height % 2)
+        crop_w = int(crop_h * target_ratio)
+        crop_w -= crop_w % 2
+        y1 = 0
+    else:
+        crop_w = width - (width % 2)
+        crop_h = int(crop_w / target_ratio)
+        crop_h -= crop_h % 2
+        y1 = max(0, (height - crop_h) // 2)
+
+    crop_w = max(2, min(crop_w, width - (width % 2)))
+    crop_h = max(2, min(crop_h, height - (height % 2)))
+    return crop_w, crop_h, y1
+
+
+def _render_vertical_clip(
+    raw_clip_name: str,
+    ass_name: str,
+    out_name: str,
+    ws: Path,
+) -> None:
+    """OpenCV face-tracking 9:16 crop + FFmpeg audio/subtitle muxing."""
+    raw_full_path = ws / raw_clip_name
+    cap = cv2.VideoCapture(str(raw_full_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Video open nahi ho paaya: {raw_full_path}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    crop_w, crop_h, y1 = _compute_9x16_box(width, height)
+
+    face_cascade = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    )
+    has_face_detector = not face_cascade.empty() and crop_w < width
+
+    ffmpeg_cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-s", f"{crop_w}x{crop_h}",
+        "-pix_fmt", "bgr24",
+        "-r", f"{fps:.3f}",
+        "-i", "-",
+        "-i", raw_clip_name,
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-vf", f"scale=1080:1920:flags=lanczos,ass={ass_name}",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        "-shortest",
+        out_name,
+    ]
+
+    # cwd=ws rakhne se Windows pe ass= path escaping bug nahi aata
+    proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, cwd=str(ws))
+
+    current_center_x = width / 2.0
+    target_center_x = width / 2.0
+    frame_idx = 0
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if has_face_detector and frame_idx % 10 == 0:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_cascade.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=5, minSize=(60, 60)
+                )
+                if len(faces) > 0:
+                    x, _, fw, _ = max(faces, key=lambda b: b[2] * b[3])
+                    target_center_x = x + fw / 2.0
+
+            delta = target_center_x - current_center_x
+            if abs(delta) > crop_w * 0.35:
+                current_center_x = target_center_x  # Camera cut pe instant snap
+            else:
+                current_center_x += delta * 0.15  # Smooth pan
+
+            x1 = int(max(0, min(width - crop_w, current_center_x - crop_w / 2.0)))
+            cropped = frame[y1 : y1 + crop_h, x1 : x1 + crop_w]
+            if proc.stdin:
+                proc.stdin.write(cropped.tobytes())
+            frame_idx += 1
+    finally:
+        cap.release()
+        if proc.stdin:
+            proc.stdin.close()
+        ret_code = proc.wait()
+        if ret_code != 0:
+            raise RuntimeError(f"FFmpeg render failed (exit code {ret_code}) for {out_name}")
+
+
+def run_editor(
+    analyst_output: dict,
+    workspace: str | Path = "work",
+    watermark_text: str | None = None,
+) -> list[dict]:
+    """Analyst ke plan se saare 9:16 Shorts render karke unki details return karta hai."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg system PATH mein nahi mila.")
+
+    ws = Path(workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+
+    vid = analyst_output["video_id"]
+    video_path = Path(analyst_output["video_path"]).resolve()
+    words = json.loads(Path(analyst_output["words_path"]).read_text(encoding="utf-8"))
+    plan = json.loads(Path(analyst_output["plan_path"]).read_text(encoding="utf-8"))
+
+    overlay_note = str(analyst_output.get("required_overlay") or "None").strip()
+    if overlay_note.lower() not in {"", "none", "n/a"} and not watermark_text:
+        print(f"[Editor] Reminder — Campaign overlay/watermark rule: {overlay_note}")
+
+    final_outputs: list[dict] = []
+
+    for idx, clip in enumerate(plan.get("clips", []), start=1):
+        start = float(clip["start"])
+        end = float(clip["end"])
+        duration = end - start
+        if duration < 5.0:
+            continue
+
+        raw_clip_name = f"{vid}_clip{idx}_raw.mp4"
+        ass_name = f"{vid}_clip{idx}.ass"
+        final_name = f"{vid}_short{idx}.mp4"
+
+        raw_clip_path = ws / raw_clip_name
+        ass_path = ws / ass_name
+        final_path = ws / final_name
+
+        print(f"\n[Editor] Clip {idx}: '{clip['title']}' ({start:.1f}s -> {end:.1f}s)")
+
+        # Step 1: Frame-accurate trim
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-ss", str(start),
+                "-i", str(video_path),
+                "-t", str(duration),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "128k",
+                str(raw_clip_path),
+            ],
+            check=True,
+        )
+
+        # Step 2: Word-level animated .ass captions
+        generate_ass_subtitles(words, start, end, ass_path, watermark_text=watermark_text)
+
+        # Step 3: 9:16 face-tracking crop + subtitle burn
+        print("[Editor] Rendering 9:16 vertical Short with captions...")
+        _render_vertical_clip(raw_clip_name, ass_name, final_name, ws)
+
+        final_outputs.append(
+            {
+                "file": str(final_path),
+                "title": clip.get("title", f"Short {idx}"),
+                "description": clip.get("description", ""),
+                "hook": clip.get("hook", ""),
+                "start": start,
+                "end": end,
+            }
+        )
+        print(f"[Editor] Ready -> {final_path}")
+
+    return final_outputs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Agent 3 (Editor) standalone on an analyzed folder.")
+    parser.add_argument("--workspace", required=True, help="Campaign work folder (e.g. work/my-campaign)")
+    parser.add_argument("--slug", required=True, help="File prefix / video_id (e.g. manual_test)")
+    parser.add_argument("--watermark", default=None, help="Optional text watermark (e.g. @handle)")
+    args = parser.parse_args()
+
+    ws = Path(args.workspace)
+    analyst_output = {
+        "video_id": args.slug,
+        "video_path": str(ws / f"{args.slug}_source.mp4"),
+        "words_path": str(ws / f"{args.slug}_words.json"),
+        "plan_path": str(ws / f"{args.slug}_plan.json"),
+    }
+    shorts = run_editor(analyst_output, workspace=ws, watermark_text=args.watermark)
+    print(json.dumps(shorts, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

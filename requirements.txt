@@ -1,0 +1,4 @@
+playwright
+gdown
+yt-dlp
+python-dotenv
