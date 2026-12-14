@@ -422,7 +422,7 @@ Rules for extraction:
 1. `is_suitable = true` ONLY if:
    - Campaign is active (not ended / budget not 100% depleted).
    - Accepts AT LEAST ONE of our target platforms: {target_str} (or does not restrict platforms).
-   - Provides EITHER a usable source footage link (YouTube/Google Drive/Dropbox) OR clearly names a creator/podcast/brand whose existing videos can be clipped. (Set false if it requires filming original self-shot UGC with no clippable source footage.)
+   - Provides EITHER a usable source footage link (YouTube/Google Drive/Dropbox) OR clearly names a creator, streamer, film, brand, or channel whose existing videos can be clipped (any category: gaming, streams, vlogs, films, comedy, commentary, tutorials, music, brands, or podcasts). Set `is_suitable = false` ONLY if it strictly requires filming original self-shot UGC with no clippable source footage.
 2. Fill `accepted_platforms` with all platforms accepted by the campaign (e.g. ["YouTube Shorts", "Instagram Reels", "TikTok"]).
 3. Set `allows_youtube_shorts = true` if YouTube/Shorts is accepted (or unrestricted), and `allows_instagram_reels = true` if Instagram/Reels is accepted (or unrestricted).
 4. `suitability_score` MUST be an integer strictly between 1 and 10 (NEVER out of 100).

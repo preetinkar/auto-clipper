@@ -12,12 +12,12 @@ ROOT = Path(__file__).resolve().parent.parent
 PROCESSED_FILE = ROOT / "processed_videos.txt"
 
 # 5 min se chhote (Shorts/trailers) aur 1 hr 55 min se bade (Groq 25MB limit risk) skip karo
-MIN_VIDEO_SEC = 300
+MIN_VIDEO_SEC = 90
 MAX_VIDEO_SEC = 6900
 
 
 def get_processed_ids() -> set[str]:
-    if not PROCESSED_FILE.exists()
+    if not PROCESSED_FILE.exists():
         return set()
     with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
         return set(line.strip() for line in f if line.strip())
@@ -123,7 +123,7 @@ def _filter_candidates(videos: list[dict], processed: set[str]) -> list[dict]:
         dur = v["duration"]
         if MIN_VIDEO_SEC <= dur <= MAX_VIDEO_SEC:
             good.append(v)
-        elif dur == 0 or dur >= 120:
+        elif dur == 0 or dur >= 65:
             # Agar duration metadata missing ho ya thoda bada/chhota ho toh fallback mein rakho
             fallback.append(v)
     return good or fallback
@@ -152,7 +152,7 @@ Content Rules: {brief.get('content_rules', [])}
 
 Selection Priority:
 1. MUST belong to the official creator/brand channel (reject random fan reupload or third-party clip channels).
-2. Prefer dialogue-heavy podcasts, interviews, or full episodes with high viral clip potential.
+2. Match the campaign's actual niche and rules (gaming, streams, vlogs, films/trailers, comedy, commentary, tutorials, brand showcases, or podcasts) — pick the video with the highest viral clip potential.
 3. Return the 0-based `chosen_index` from the list below.
 
 Candidate Videos:
@@ -229,7 +229,7 @@ def resolve_source_video(brief: dict) -> dict:
         raise RuntimeError("Campaign brief mein na URL hai aur na hi creator_name.")
 
     print(f"[SourceResolver] Level 3 (YouTube Auto-Search): '{creator}'")
-    search_results = _search_youtube(f"{creator} full podcast OR interview OR video", max_results=10)
+    search_results = _search_youtube(f"{creator} official", max_results=10)
     if not search_results:
         search_results = _search_youtube(creator, max_results=10)
 
