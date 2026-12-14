@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 from urllib.parse import urlparse
 import yt_dlp
 from pydantic import BaseModel
@@ -129,6 +130,32 @@ def _filter_candidates(videos: list[dict], processed: set[str]) -> list[dict]:
     return good or fallback
 
 
+def _generate_with_retry(
+    client: genai.Client,
+    model_name: str,
+    contents: str,
+    config: types.GenerateContentConfig,
+):
+    last_err: Exception | None = None
+    for attempt in range(1, 5):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                wait_sec = 2 ** attempt  # 2s, 4s, 8s, 16s
+                print(f"[SourceResolver] Gemini busy ({attempt}/4), retrying in {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            raise
+    raise last_err or RuntimeError("Gemini API call failed after retries.")
+
+
 def _pick_best_video_with_gemini(candidates: list[dict], brief: dict) -> dict:
     """Gemini se verify karwata hai ki video official creator ka hai aur campaign rules se match karta hai."""
     if len(candidates) == 1:
@@ -160,8 +187,9 @@ Candidate Videos:
 """
 
     client = genai.Client()
-    res = client.models.generate_content(
-        model="gemini-3.8-flash",
+    res = _generate_with_retry(
+        client,
+        "gemini-3.8-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
