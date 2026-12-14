@@ -168,8 +168,13 @@ class CampaignScout:
                 str(self.profile_dir),
                 channel="chrome",
                 headless=headless,
-                viewport={"width": 1280, "height": 900},
-                args=["--disable-blink-features=AutomationControlled"],
+                no_viewport=True,
+                ignore_default_args=["--enable-automation"],
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-gpu",
+                    "--start-maximized",
+                ],
             )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
