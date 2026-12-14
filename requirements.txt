@@ -2,3 +2,7 @@ playwright
 gdown
 yt-dlp
 python-dotenv
+google-genai
+groq
+pydantic
+opencv-python

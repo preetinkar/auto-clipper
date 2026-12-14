@@ -47,6 +47,11 @@ def main() -> int:
     parser.add_argument("--headless", action="store_true", help="Hide browser (may trigger Cloudflare)")
     parser.add_argument("--force", action="store_true", help="Run even if campaign is marked unsuitable")
     parser.add_argument("--include-seen", action="store_true", help="Do not skip already processed campaigns")
+    parser.add_argument(
+        "--platforms",
+        default="youtube,instagram",
+        help="Target platforms (comma-separated: youtube, instagram, tiktok)",
+    )
     parser.add_argument("--work", default="work", help="Folder for raw downloads & temp files")
     parser.add_argument("--out", default="output", help="Folder for final ready-to-upload Shorts")
     args = parser.parse_args()
@@ -59,12 +64,14 @@ def main() -> int:
     # 1. Agent 1: Campaign Scout
     print("1. Scanning Whop Content Rewards campaigns...")
     try:
+        allowed_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
         scout = CampaignScout()
         briefs = scout.find_campaigns(
             limit=args.limit,
             target_url=args.url,
             headless=args.headless,
             skip_processed=(args.url is None and not args.include_seen),
+            allowed_platforms=allowed_platforms,
         )
     except FileNotFoundError as error:
         print(f"Error: {error}")
@@ -97,6 +104,7 @@ def main() -> int:
         print(f"\n================ [{idx}/{len(tasks)}] {brief.campaign_name} ================")
         print(f"URL       : {brief.campaign_url}")
         print(f"Payout    : {brief.payout_summary}")
+        print(f"Platforms : {', '.join(brief.accepted_platforms) or 'Unspecified'}")
         print(f"Duration  : {brief.min_duration_sec}s - {brief.max_duration_sec}s")
         print(f"Watermark : {brief.required_overlay_or_watermark}")
 
@@ -118,6 +126,7 @@ def main() -> int:
                 source_url=source_video["url"],
                 campaign_brief=brief_dict,
                 workspace=str(task.work_dir),
+                target_platforms=allowed_platforms,
             )
 
             # 4. Agent 3: Editor (9:16 face-track crop + captions)
@@ -142,6 +151,9 @@ def main() -> int:
                 "campaign_name": brief.campaign_name,
                 "campaign_url": brief.campaign_url,
                 "payout_summary": brief.payout_summary,
+                "accepted_platforms": brief.accepted_platforms,
+                "allows_youtube_shorts": brief.allows_youtube_shorts,
+                "allows_instagram_reels": brief.allows_instagram_reels,
                 "source_video_url": source_video["url"],
                 "required_hashtags": brief.required_hashtags,
                 "watermark_note": brief.required_overlay_or_watermark,

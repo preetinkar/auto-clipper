@@ -1,16 +1,24 @@
 """Auto Clipper agents."""
 
-from agents.analyst import Analysis, Analyst
-from agents.campaign_scout import Campaign, CampaignScout, Task, distribute, parse_rules
-from agents.editor import Editor
+from agents.analyst import run_analyst
+from agents.campaign_scout import (
+    CampaignBrief,
+    CampaignScout,
+    Task,
+    distribute,
+    mark_campaign_processed,
+)
+from agents.editor import run_editor
+from agents.source_resolver import mark_video_processed, resolve_source_video
 
 __all__ = [
-    "Analysis",
-    "Analyst",
-    "Campaign",
+    "CampaignBrief",
     "CampaignScout",
-    "Editor",
     "Task",
     "distribute",
-    "parse_rules",
+    "mark_campaign_processed",
+    "mark_video_processed",
+    "resolve_source_video",
+    "run_analyst",
+    "run_editor",
 ]

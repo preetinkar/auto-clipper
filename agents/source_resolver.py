@@ -6,8 +6,10 @@ import yt_dlp
 from pydantic import BaseModel
 from google import genai
 from google.genai import types
+from pathlib import Path
 
-PROCESSED_FILE = "processed.txt"
+ROOT = Path(__file__).resolve().parent.parent
+PROCESSED_FILE = ROOT / "processed_videos.txt"
 
 # 5 min se chhote (Shorts/trailers) aur 1 hr 55 min se bade (Groq 25MB limit risk) skip karo
 MIN_VIDEO_SEC = 300
@@ -15,7 +17,7 @@ MAX_VIDEO_SEC = 6900
 
 
 def get_processed_ids() -> set[str]:
-    if not os.path.exists(PROCESSED_FILE):
+    if not PROCESSED_FILE.exists()
         return set()
     with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
         return set(line.strip() for line in f if line.strip())
@@ -167,6 +169,7 @@ Candidate Videos:
             temperature=0.0,
         ),
     )
+    if not res.text: return candidates[0]
     data = json.loads(res.text)
     idx = int(data.get("chosen_index", 0))
     if 0 <= idx < len(candidates):

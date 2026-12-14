@@ -1,14 +1,15 @@
 import os
 import shutil
+from anyio import Path
 from dotenv import load_dotenv
 from groq import Groq
 from google import genai
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 
 def check_setup():
-    for tool in ["ffmpeg", "yt-dlp"]:
+    for tool in ["ffmpeg","ffprobe","yt-dlp"]:
         path = shutil.which(tool)
         if not path:
             print(f"[FAIL] {tool} system PATH mein nahi mila. Pehle isko install karo.")

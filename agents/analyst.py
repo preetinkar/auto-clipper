@@ -211,6 +211,7 @@ def run_analyst(
     campaign_brief: dict,
     workspace: str | Path = "work",
     model_name: str = "gemini-3.8-flash",
+    target_platforms: list[str] | None = None,
 ) -> dict:
     """Source prepare -> ffprobe -> Whisper -> Gemini rule-based viral clip plan."""
     if not shutil.which("ffmpeg"):
@@ -274,11 +275,34 @@ def run_analyst(
     rules_text = "\n".join(f"- {r}" for r in (campaign_brief.get("content_rules") or []))
     forbidden_text = "\n".join(f"- {r}" for r in (campaign_brief.get("forbidden_rules") or []))
     hashtags_text = " ".join(campaign_brief.get("required_hashtags") or [])
+    label_map = {
+        "youtube": "YouTube Shorts",
+        "instagram": "Instagram Reels",
+        "tiktok": "TikTok",
+    }
+    chosen_labels = [
+        label_map.get(p.strip().lower(), p.strip())
+        for p in (target_platforms or [])
+        if p.strip()
+    ]
+    accepted = [p.strip() for p in (campaign_brief.get("accepted_platforms") or []) if p.strip()]
+
+    if chosen_labels and accepted:
+        # Sirf wahi platforms rakho jo user aur campaign dono mein common hain
+        matched = [
+            a for a in accepted
+            if any(c.split()[0].lower() in a.lower() for c in chosen_labels)
+        ]
+        effective_platforms = matched or chosen_labels
+    else:
+        effective_platforms = accepted or chosen_labels or ["YouTube Shorts", "Instagram Reels"]
+
+    platforms_text = ", ".join(effective_platforms)
 
     print(f"[Analyst] Planning {num_clips} clip(s) ({min_d}s-{max_d}s) with {model_name}...")
     gemini_client = genai.Client()
     prompt = f"""
-You are a YouTube Shorts clipping director working on a paid Content Rewards campaign.
+You are a short-form clipping director ({platforms_text}) working on a paid Content Rewards campaign.
 Follow EVERY campaign rule strictly so the submission is never rejected.
 
 Campaign: {raw_name}
@@ -300,7 +324,7 @@ Instructions:
 - End cleanly on a complete thought or punchline.
 - Timestamps must be in seconds between 0 and {duration:.1f}.
 - Title must be punchy and under 60 characters.
-- Write a ready-to-paste YouTube Shorts description containing all required hashtags.
+- Write a ready-to-paste caption/description for {platforms_text} containing all required hashtags.
 
 Transcript:
 {transcript_text}
