@@ -36,7 +36,7 @@ def generate_ass_subtitles(
     clip_end: float,
     ass_path: Path,
     watermark_text: str | None = None,
-) -> None:
+) -> bool:
     """3-word chunks mein active word yellow highlight ke saath .ass file banata hai."""
     clip_dur = max(0.5, clip_end - clip_start)
     clip_words = [
@@ -91,7 +91,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{' '.join(parts)}\n")
 
-    ass_path.write_text("".join(lines), encoding="utf-8")
+    has_events = len(lines) > 1
+    if has_events:
+        ass_path.write_text("".join(lines), encoding="utf-8")
+    return has_events
 
 
 def _compute_9x16_box(width: int, height: int) -> tuple[int, int, int]:
@@ -115,7 +118,7 @@ def _compute_9x16_box(width: int, height: int) -> tuple[int, int, int]:
 
 def _render_vertical_clip(
     raw_clip_name: str,
-    ass_name: str,
+    ass_name: str | None,
     out_name: str,
     ws: Path,
 ) -> None:
@@ -135,6 +138,8 @@ def _render_vertical_clip(
     )
     has_face_detector = not face_cascade.empty() and crop_w < width
 
+    vf_chain = f"scale=1080:1920:flags=lanczos,ass={ass_name}" if ass_name else "scale=1080:1920:flags=lanczos"
+
     ffmpeg_cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo",
@@ -146,7 +151,7 @@ def _render_vertical_clip(
         "-i", raw_clip_name,
         "-map", "0:v:0",
         "-map", "1:a:0?",
-        "-vf", f"scale=1080:1920:flags=lanczos,ass={ass_name}",
+        "-vf", vf_chain,
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "22",
@@ -254,12 +259,13 @@ def run_editor(
             check=True,
         )
 
-        # Step 2: Word-level animated .ass captions
-        generate_ass_subtitles(words, start, end, ass_path, watermark_text=watermark_text)
+        # Step 2: Word-level animated .ass captions (agar speech ya watermark ho)
+        has_ass = generate_ass_subtitles(words, start, end, ass_path, watermark_text=watermark_text)
 
-        # Step 3: 9:16 face-tracking crop + subtitle burn
-        print("[Editor] Rendering 9:16 vertical Short with captions...")
-        _render_vertical_clip(raw_clip_name, ass_name, final_name, ws)
+        # Step 3: 9:16 face-tracking crop + optional subtitle burn
+        label = "with captions" if has_ass else "(visual-only, no captions)"
+        print(f"[Editor] Rendering 9:16 vertical Short {label}...")
+        _render_vertical_clip(raw_clip_name, ass_name if has_ass else None, final_name, ws)
 
         final_outputs.append(
             {
