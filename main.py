@@ -26,6 +26,33 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 
+MEDIA_CLEANUP_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".wav"}
+
+
+def _cleanup_work_media(work_dir: Path, protected_files: set[Path] | None = None) -> None:
+    """Clips render hone ke baad work_dir se heavy source/temp media delete karta hai."""
+    keep = {p.resolve() for p in (protected_files or set())}
+    deleted_count = 0
+    freed_bytes = 0
+
+    for f in work_dir.iterdir():
+        if not f.is_file():
+            continue
+        if f.suffix.lower() not in MEDIA_CLEANUP_EXTS:
+            continue
+        if f.resolve() in keep:
+            continue
+        try:
+            freed_bytes += f.stat().st_size
+            f.unlink()
+            deleted_count += 1
+        except OSError as e:
+            print(f"[Cleanup] Could not delete {f.name}: {e}")
+
+    if deleted_count:
+        freed_mb = freed_bytes / (1024 * 1024)
+        print(f"[Cleanup] Deleted {deleted_count} temp/source file(s), freed {freed_mb:.1f} MB.")
+
 
 def main() -> int:
     load_dotenv(ROOT / ".env")
@@ -54,6 +81,11 @@ def main() -> int:
     )
     parser.add_argument("--work", default="work", help="Folder for raw downloads & temp files")
     parser.add_argument("--out", default="output", help="Folder for final ready-to-upload Shorts")
+    parser.add_argument(
+        "--keep-source",
+        action="store_true",
+        help="Do not delete downloaded source video/audio after clips are rendered",
+    )
     args = parser.parse_args()
 
     work_root = ROOT / args.work
@@ -169,6 +201,11 @@ def main() -> int:
             if source_video.get("video_id"):
                 mark_video_processed(source_video["video_id"])
             mark_campaign_processed(brief.campaign_url)
+
+            # Sirf tab delete karo jab final clips successfully output mein ban chuke hon
+            if not args.keep_source and final_items:
+                protected = {Path(c["file"]).resolve() for c in final_items if c.get("file")}
+                _cleanup_work_media(task.work_dir, protected_files=protected)
 
             print(f"[Done] {len(final_items)} Short(s) ready in: {campaign_out_dir}")
             completed += 1
