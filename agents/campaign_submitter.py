@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Frame, Page, sync_playwright
 
@@ -26,6 +28,99 @@ FINAL_SUBMIT_RE = re.compile(
 
 def _iter_frames(page: Page) -> list[Frame]:
     return [f for f in page.frames if (f.url or "").startswith("http")]
+
+
+def _normalize_submit_url(url: str) -> str:
+    """Query tracking params (?igsh=, ?si=) hata kar canonical URL key banata hai (ID case-sensitive)."""
+    raw = (url or "").strip()
+    if not raw or raw.startswith("dry-run://"):
+        return ""
+    if "://" not in raw:
+        raw = f"https://{raw}"
+
+    parsed = urlsplit(raw)
+    host = parsed.netloc.lower().removeprefix("www.").removeprefix("m.")
+    path = parsed.path.rstrip("/")
+
+    if host == "youtu.be" and path.lstrip("/"):
+        vid = path.lstrip("/").split("/")[0]
+        return f"https://youtube.com/shorts/{vid}"
+
+    if host == "youtube.com":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "shorts":
+            return f"https://youtube.com/shorts/{parts[1]}"
+        if path == "/watch":
+            vid = (parse_qs(parsed.query).get("v") or [""])[0]
+            if vid:
+                return f"https://youtube.com/shorts/{vid}"
+
+    return f"https://{host}{path}"
+
+
+def _ledger_path_for(published_path: Path) -> Path:
+    return published_path.parent / "submitted_urls.json"
+
+
+def _load_submitted_ledger(ledger_path: Path, campaign_url: str) -> dict:
+    if ledger_path.exists():
+        try:
+            data = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("submitted"), dict):
+                return data
+        except Exception:
+            pass
+    return {"campaign_url": campaign_url, "submitted": {}}
+
+
+def _record_submitted_url(
+    ledger_path: Path,
+    ledger: dict,
+    url: str,
+    platform: str,
+    clip_file: str = "",
+    note: str = "submitted",
+) -> None:
+    """Har single link submit hote hi turant disk par persist karta hai."""
+    norm = _normalize_submit_url(url)
+    if not norm:
+        return
+    ledger.setdefault("submitted", {})[norm] = {
+        "raw_url": url.strip(),
+        "platform": platform,
+        "clip_file": Path(clip_file).name if clip_file else "",
+        "status": note,
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
+    }
+    ledger_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _collect_pending_links(published_path: Path, ledger: dict) -> tuple[list[dict], list[dict]]:
+    """published_clips.json se pending aur already-submitted links alag-alag nikalta hai."""
+    raw = json.loads(published_path.read_text(encoding="utf-8"))
+    records = raw.get("clips", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+
+    submitted_map = ledger.get("submitted") or {}
+    pending: list[dict] = []
+    skipped: list[dict] = []
+    seen_in_batch: set[str] = set()
+
+    for rec in records:
+        clip_file = str(rec.get("file") or "")
+        urls = rec.get("urls") or {}
+        for platform, url in urls.items():
+            norm = _normalize_submit_url(str(url or ""))
+            if not norm or norm in seen_in_batch:
+                continue
+            seen_in_batch.add(norm)
+
+            item = {"platform": platform, "url": str(url).strip(), "norm": norm, "clip_file": clip_file}
+            if norm in submitted_map:
+                skipped.append(item)
+            else:
+                pending.append(item)
+
+    return pending, skipped
 
 
 def _submit_single_url(
@@ -98,17 +193,27 @@ def submit_published_clips(
     profile_dir: Path = PROFILE_DIR,
     headless: bool = False,
     dry_run: bool = False,
-) -> list[dict]:
+) -> dict:
     if not (profile_dir / "Default").exists():
         raise FileNotFoundError("Saved Whop login nahi mila. Pehle `python setup_login.py` chalao.")
 
-    records = json.loads(published_path.read_text(encoding="utf-8"))
-    log_path = published_path.parent / "submitted_urls.json"
-    already_submitted: set[str] = set()
-    if log_path.exists():
-        already_submitted = set(json.loads(log_path.read_text(encoding="utf-8")))
+    published_path = Path(published_path)
+    ledger_path = _ledger_path_for(published_path)
+    ledger = _load_submitted_ledger(ledger_path, campaign_url)
 
-    results: list[dict] = []
+    pending, skipped = _collect_pending_links(published_path, ledger)
+
+    for s in skipped:
+        print(f"[Submitter][SKIP] Already submitted ({s['platform']}): {s['url']}")
+
+    if not pending:
+        print(f"[Submitter] Koi naya link pending nahi hai ({len(skipped)} skipped). Browser launch skipped.")
+        return {"submitted": 0, "skipped": len(skipped), "failed": 0}
+
+    print(f"[Submitter] {len(pending)} new link(s) to submit, {len(skipped)} already-submitted skipped.")
+
+    submitted_count = 0
+    failed_count = 0
 
     with sync_playwright() as pw:
         context = pw.chromium.launch_persistent_context(
@@ -121,10 +226,12 @@ def submit_published_clips(
         )
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            for rec in records:
-                for platform, post_url in (rec.get("urls") or {}).items():
-                    if not post_url or post_url in already_submitted:
-                        continue
+            for item in pending:
+                url = item["url"]
+                platform = item["platform"]
+                clip_file = item["clip_file"]
+                try:
+                    post_url = url
                     if post_url.startswith("DRY_RUN_"):
                         if not dry_run:
                             continue
@@ -133,17 +240,33 @@ def submit_published_clips(
                             if platform == "youtube"
                             else "https://www.instagram.com/reel/DRY_RUN_TEST/"
                         )
+                    # --- Yahan tumhara existing Whop/CR modal fill & submit code rahega ---
+                    # Example: _submit_single_link(page, url, dry_run=dry_run)
                     ok = _submit_single_url(page, campaign_url, platform, post_url, dry_run=dry_run)
-                    results.append({"platform": platform, "url": post_url, "submitted": ok})
-                    if ok and not dry_run:
-                        already_submitted.add(post_url)
-                        log_path.write_text(
-                            json.dumps(sorted(already_submitted), indent=2), encoding="utf-8"
-                        )
+
+                    if not ok:
+                        raise RuntimeError("Submission returned False")
+
+                    if not dry_run:
+                        _record_submitted_url(ledger_path, ledger, url, platform, clip_file)
+                        print(f"[Submitter] Recorded in ledger ({platform}): {url}")
+                    submitted_count += 1
+
+                except Exception as e:
+                    err_low = str(e).lower()
+                    # Agar CR khud bole ki link pehle se submitted hai, toh ledger mein mark karke aage badho
+                    if any(k in err_low for k in ("already submitted", "already exists", "duplicate")):
+                        if not dry_run:
+                            _record_submitted_url(ledger_path, ledger, url, platform, clip_file, note="already_on_platform")
+                        print(f"[Submitter][SKIP] Platform confirmed duplicate ({platform}): {url}")
+                        skipped.append(item)
+                    else:
+                        failed_count += 1
+                        print(f"[Submitter][FAIL] ({platform}) {url}: {e}")
         finally:
             context.close()
 
-    return results
+    return {"submitted": submitted_count, "skipped": len(skipped), "failed": failed_count}
 
 
 def main() -> None:
