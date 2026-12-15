@@ -282,53 +282,127 @@ def _upload_youtube_short(
         page.close()
 
 
-def _fill_instagram_caption(page: Page, caption: str) -> None:
-    """Instagram ke Lexical caption editor mein text, @mentions, aur #hashtags safely dalta aur verify karta hai."""
-    caption_box = page.locator("div[aria-label='Write a caption...']").first
-    if caption_box.count() == 0:
-        caption_box = page.locator("div[role='dialog'] div[role='textbox']").first
-    caption_box.wait_for(state="visible", timeout=20000)
+def _build_instagram_caption(clip: dict, pack: dict) -> str:
+    """Guarantees hook + creator mention + hashtags har Instagram Reel caption mein hon."""
+    title = (clip.get("title") or "").strip()
+    desc = (clip.get("description") or "").strip()
 
-    clean_caption = caption.strip()[:2100]
+    # Duplicate title avoid karo agar description already title se shuru hoti ho
+    if title and title.lower() not in desc.lower()[:120]:
+        caption = f"{title}\n\n{desc}" if desc else title
+    else:
+        caption = desc or title
+
+    # Creator mention / credit ensure karo
+    mention = (clip.get("creator_mention") or pack.get("instagram_handle") or "").strip()
+    creator = (pack.get("creator_name") or "").strip()
+    if mention and mention.lower() not in caption.lower():
+        caption = f"{caption}\n\nCredit: {mention}"
+    elif creator and creator.lower() not in caption.lower():
+        caption = f"{caption}\n\nCredit: {creator}"
+
+    # Hashtags collect karo (mandatory + clip hashtags + creator/reels fallback)
+    raw_tags: list[str] = []
+    raw_tags.extend(pack.get("required_hashtags") or [])
+    raw_tags.extend(clip.get("hashtags") or [])
+    if not raw_tags:
+        creator_slug = re.sub(r"[^a-zA-Z0-9]", "", creator.lower())
+        if creator_slug:
+            raw_tags.append(f"#{creator_slug}")
+        raw_tags.extend(["#reels", "#reelsinstagram", "#viral", "#explore", "#clips"])
+    elif not any("reel" in str(t).lower() for t in raw_tags):
+        raw_tags.append("#reels")
+
+    missing_tags: list[str] = []
+    seen: set[str] = set()
+    for t in raw_tags:
+        tag = str(t).strip()
+        if not tag:
+            continue
+        if not tag.startswith("#"):
+            tag = f"#{tag}"
+        low = tag.lower()
+        if low not in seen and low not in caption.lower():
+            seen.add(low)
+            missing_tags.append(tag)
+
+    if missing_tags:
+        caption = f"{caption}\n\n{' '.join(missing_tags[:10])}"
+
+    return caption[:2150].strip()
+
+
+def _select_instagram_original_crop(page: Page) -> None:
+    """Instagram ke default 1:1 crop ko switch karke Original (9:16 vertical) select karta hai."""
+    crop_btn = page.locator(
+        "button:has(svg[aria-label='Select crop']), svg[aria-label='Select crop']"
+    ).first
+    crop_btn.wait_for(state="visible", timeout=20000)
+    crop_btn.click()
+    page.wait_for_timeout(1200)
+
+    # 'Original' ya '9:16' option select karo
+    for label in ("Original", "9:16"):
+        opt = page.locator(
+            f"div[role='button']:has-text('{label}'), button:has-text('{label}'), span:text-is('{label}')"
+        ).first
+        if opt.count() > 0 and opt.is_visible():
+            opt.click()
+            page.wait_for_timeout(1200)
+            print(f"[Publisher][IG] Crop set to '{label}' (9:16 vertical).")
+            return
+
+    raise RuntimeError("Instagram crop menu mein 'Original' / '9:16' option nahi mila (1:1 upload abort kar raha hun).")
+
+
+def _fill_instagram_caption(page: Page, caption_box, caption: str) -> str:
+    """Lexical caption box mein Shift+Enter + insert_text se safely caption/hashtags fill aur verify karta hai."""
+    caption_box.wait_for(state="visible", timeout=20000)
     caption_box.click()
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(500)
+
+    # Clear existing text if any
     page.keyboard.press("Control+A")
     page.keyboard.press("Backspace")
     page.wait_for_timeout(300)
 
-    # Method 1: Line-by-line insert_text + Escape (autocomplete dropdown dismiss karne ke liye)
-    lines = clean_caption.replace("\r\n", "\n").split("\n")
+    lines = caption.replace("\r\n", "\n").split("\n")
     for idx, line in enumerate(lines):
         if line:
             page.keyboard.insert_text(line)
             page.wait_for_timeout(150)
-            # Agar @ ya # popup khula ho toh Escape se band karo taaki Enter usse select na kare
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(100)
+            # Agar # ya @ autocomplete dropdown khula ho toh Escape se band karo
+            if "#" in line or "@" in line:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
         if idx < len(lines) - 1:
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(100)
+            page.keyboard.press("Shift+Enter")
+            page.wait_for_timeout(80)
 
-    page.wait_for_timeout(500)
-    entered = (caption_box.inner_text() or "").strip()
+    page.wait_for_timeout(800)
+    actual_text = (caption_box.inner_text() or "").strip()
 
-    # Verify: agar Lexical ne text ya '#' drop kiya toh Clipboard Paste fallback use karo
-    needs_hashtags = "#" in clean_caption
-    if len(entered) < min(20, len(clean_caption)) or (needs_hashtags and "#" not in entered):
+    # Fallback agar insert_text Lexical box mein register na hua ho
+    if "#" not in actual_text and "#" in caption:
         print("[Publisher][IG] Retrying caption via clipboard paste...")
         caption_box.click()
         page.keyboard.press("Control+A")
         page.keyboard.press("Backspace")
-        page.wait_for_timeout(300)
-        page.evaluate("(txt) => navigator.clipboard.writeText(txt)", clean_caption)
+        page.evaluate(
+            "(txt) => navigator.clipboard.writeText(txt)",
+            caption,
+        )
         page.keyboard.press("Control+V")
-        page.wait_for_timeout(600)
-        page.keyboard.press("Escape")
-        entered = (caption_box.inner_text() or "").strip()
+        page.wait_for_timeout(1000)
+        actual_text = (caption_box.inner_text() or "").strip()
 
-    tag_count = len(re.findall(r"#[A-Za-z0-9_]+", entered))
-    mention_count = len(re.findall(r"@[A-Za-z0-9_.]+", entered))
-    print(f"[Publisher][IG] Caption verified in box ({len(entered)} chars, {tag_count} hashtags, {mention_count} mentions).")
+    if "#" not in actual_text:
+        raise RuntimeError(
+            f"Instagram caption box mein hashtags verify nahi hue (aborting Share). Box text: {actual_text[:120]!r}"
+        )
+
+    print(f"[Publisher][IG] Caption + hashtags verified ({len(actual_text)} chars).")
+    return actual_text
 
 
 def _upload_instagram_reel(
@@ -362,9 +436,11 @@ def _upload_instagram_reel(
             ok_btn.first.click()
             page.wait_for_timeout(1000)
 
-        # Video preview load hone aur Next button ready hone ka wait karo
+        # Video preview load hone aur Next button ready hone ka wait karo, phir 1:1 ko Original (9:16) mein switch karo
         next_btn = page.get_by_role("button", name=re.compile(r"^next$", re.I)).first
         next_btn.wait_for(state="visible", timeout=60000)
+        _select_instagram_original_crop(page)
+
         next_btn.click()
         page.wait_for_timeout(2000)
 
@@ -375,7 +451,8 @@ def _upload_instagram_reel(
         page.wait_for_timeout(2000)
 
         # Caption box (verified with hashtags + @mentions)
-        _fill_instagram_caption(page, caption)
+        caption_box = page.locator("div[aria-label='Write a caption...'], div[role='textbox']").first
+        verified_caption = _fill_instagram_caption(page, caption_box, caption)
         page.wait_for_timeout(800)
 
         if dry_run:
@@ -705,6 +782,7 @@ def publish_campaign_clips(
             viewport={"width": 1280, "height": 900},
             ignore_default_args=["--enable-automation"],
             args=["--disable-blink-features=AutomationControlled"],
+            permissions=["clipboard-read", "clipboard-write"],
         )
         try:
             for clip in clips:
@@ -729,8 +807,9 @@ def publish_campaign_clips(
 
                 if "instagram" in targets and not urls_by_platform.get("instagram", "").startswith("http"):
                     try:
+                        ig_caption = _build_instagram_caption(clip, pack)
                         urls_by_platform["instagram"] = _upload_instagram_reel(
-                            context, video_file, desc, dry_run=dry_run
+                            context, video_file, ig_caption, dry_run=dry_run
                         )
                     except Exception as e:
                         print(f"[Publisher][IG] Upload failed for {video_file.name}: {e}")

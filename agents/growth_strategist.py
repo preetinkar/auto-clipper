@@ -31,6 +31,7 @@ CACHE_TTL_SEC = 7 * 24 * 3600  # 7 days
 class OptimizedClipCopy(BaseModel):
     clip_index: int
     title: str
+    creator_mention: str
     description: str
     hashtags: list[str]
     pinned_comment: str
@@ -103,6 +104,7 @@ Return a concise, actionable playbook covering ONLY what directly improves views
 2. Caption structure (length, SEO keywords, curiosity loop, comment/save triggers).
 3. Optimal hashtag strategy right now (exact count + 8-12 relevant niche and discovery hashtags for "{niche_topic}").
 4. Engagement triggers (pinned comment patterns that spark replies).
+5. Official Instagram @handle and YouTube @handle of the creator/brand "{niche_topic}" (if publicly verified; otherwise state "None").
 
 Keep it concrete, under 350 words, no generic fluff.
 """
@@ -197,14 +199,16 @@ Clips to Optimize:
 {json.dumps(clip_summaries, indent=2, ensure_ascii=False)}
 
 Instructions for EACH clip (return exact matching `clip_index`):
-1. `title`: Max 58 characters. High-curiosity, natural spoken English, searchable niche keyword near the start. Avoid all-caps spam or fake clickbait.
-2. `description`: Ready-to-paste caption with:
-   - Line 1: Pattern-interrupt hook or curiosity payoff teaser (visible before the fold).
-   - Line 2: 1 short natural engagement question (e.g. inviting viewers to comment their take or save for later).
-   - Last line: ALL mandatory campaign hashtags + 3 to 5 highly relevant niche & discovery hashtags (total max 6-7 hashtags; include #shorts if YouTube is targeted).
-3. `hashtags`: Exact list of hashtags included in the description.
-4. `pinned_comment`: 1 short, engaging comment the creator can pin to trigger replies.
-5. `applied_tricks`: 2-3 short bullets stating which growth techniques were applied.
+1. `title`: Max 58 characters. High-curiosity, searchable niche keyword front-loaded, zero fake clickbait.
+2. `creator_mention`: Creator's official @handle from the playbook (e.g. "@drguillaumedulude") or "Credit: {creator}" if no verified handle is found.
+3. `description`: Ready-to-paste viral caption structured for maximum reach & watch-time:
+   - Line 1: Scroll-stopping curiosity hook / bold takeaway (visible before 'more' fold).
+   - Line 2: 1 short SEO-rich value line + natural engagement CTA (e.g. "Save this for later" or a specific question that sparks comments).
+   - Line 3: Creator credit/mention (e.g. "Via @handle" or "Credit: Creator Name").
+   - Line 4: ALL mandatory campaign hashtags + 5 to 7 targeted hashtags (mix of niche-specific, topic keywords, creator name tag, and #reels / #shorts). NEVER leave hashtags empty.
+4. `hashtags`: Exact list of all hashtags used (each starting with '#', minimum 5 hashtags).
+5. `pinned_comment`: 1 short, mildly debatable or relatable comment to pin and double comment velocity.
+6. `applied_tricks`: 2-3 short bullets stating which growth techniques were applied.
 """
 
     client = genai.Client()
@@ -233,17 +237,31 @@ Instructions for EACH clip (return exact matching `clip_index`):
             continue
 
         desc = opt.description.strip()
-        # Hard guard: koi bhi mandatory campaign hashtag miss na ho
-        missing_req = [t for t in required_tags if t.lower() not in desc.lower()]
-        if missing_req:
-            desc = f"{desc}\n{' '.join(missing_req)}".strip()
+        tags_clean = [t if t.startswith("#") else f"#{t}" for t in (opt.hashtags or []) if t.strip()]
+        mention = (opt.creator_mention or "").strip()
+
+        if mention and mention.lower() not in desc.lower():
+            desc = f"{desc}\n\n{mention}".strip()
+
+        # Hard guard: saare mandatory + generated hashtags description mein hone hi chahiye
+        all_required = required_tags + tags_clean
+        missing_tags = []
+        seen_low = set()
+        for t in all_required:
+            low = t.lower()
+            if low not in seen_low and low not in desc.lower():
+                seen_low.add(low)
+                missing_tags.append(t)
+        if missing_tags:
+            desc = f"{desc}\n\n{' '.join(missing_tags)}".strip()
 
         updated.append(
             {
                 **orig,
                 "title": opt.title.strip()[:95],
+                "creator_mention": mention,
                 "description": desc,
-                "hashtags": opt.hashtags,
+                "hashtags": tags_clean,
                 "pinned_comment": opt.pinned_comment.strip(),
                 "applied_tricks": opt.applied_tricks,
             }
