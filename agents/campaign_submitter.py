@@ -49,7 +49,14 @@ def _submit_single_url(
             break
 
     if target_frame is None:
-        print("[Submitter] Submit button nahi mila (check karo campaign joined hai ya nahi).")
+        print("[Submitter] Submit button nahi mila. Visible buttons:")
+        for frame in _iter_frames(page):
+            try:
+                btns = [t.strip().replace("\n", " ") for t in frame.locator("button").all_inner_texts() if t.strip()]
+                if btns:
+                    print(f"  Frame ({frame.url[:60]}): {btns[:20]}")
+            except Exception:
+                pass
         return False
 
     # Agar modal mein platform selector (YouTube / Instagram) ho toh click karo
@@ -116,8 +123,16 @@ def submit_published_clips(
             page = context.pages[0] if context.pages else context.new_page()
             for rec in records:
                 for platform, post_url in (rec.get("urls") or {}).items():
-                    if not post_url or post_url.startswith("DRY_RUN_") or post_url in already_submitted:
+                    if not post_url or post_url in already_submitted:
                         continue
+                    if post_url.startswith("DRY_RUN_"):
+                        if not dry_run:
+                            continue
+                        post_url = (
+                            "https://youtube.com/shorts/DRY_RUN_TEST"
+                            if platform == "youtube"
+                            else "https://www.instagram.com/reel/DRY_RUN_TEST/"
+                        )
                     ok = _submit_single_url(page, campaign_url, platform, post_url, dry_run=dry_run)
                     results.append({"platform": platform, "url": post_url, "submitted": ok})
                     if ok and not dry_run:
