@@ -25,12 +25,12 @@ load_dotenv(os.path.join(ROOT, ".env"))
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_GEMINI_CHAIN = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
 ]
+
+# Jo model is run mein fail/timeout ho gaya, use baaki clips pe dubara try mat karo
+_SKIPPED_MODELS: set[str] = set()
 
 NON_CHAT_HINTS = (
     "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
@@ -182,11 +182,14 @@ def generate_structured(
     *,
     temperature: float = 0.4,
     use_lite_before_groq: bool = True,
-    timeout_ms: int = 60_000,
+    timeout_ms: int = 35_000,
     system_prompt: str = "You are a precise assistant. Always output valid JSON matching the requested schema.",
 ) -> tuple[T, str]:
-    """Runs GEMINI_MODEL_CHAIN -> Groq fallback and returns (parsed_model, engine_label)."""
-    chain = get_gemini_chain(use_lite_before_groq=use_lite_before_groq)
+    """Runs active Gemini chain (skipping already-failed models) -> Groq fallback."""
+    chain = [
+        m for m in get_gemini_chain(use_lite_before_groq=use_lite_before_groq)
+        if m not in _SKIPPED_MODELS
+    ]
 
     for idx, model_name in enumerate(chain, start=1):
         _log(f"[LLMRouter] Trying Gemini {idx}/{len(chain)} ({model_name})...")
@@ -200,7 +203,8 @@ def generate_structured(
             )
             return parsed, f"Gemini ({model_name})"  # type: ignore[return-value]
         except Exception as e:
-            _log(f"[LLMRouter] {model_name} skipped -> {str(e)[:115]}")
+            _SKIPPED_MODELS.add(model_name)
+            _log(f"[LLMRouter] {model_name} failed (cached skip for this run) -> {str(e)[:100]}")
 
     parsed_groq, groq_model = _call_groq_fallback(
         prompt=prompt,
