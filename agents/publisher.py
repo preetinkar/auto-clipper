@@ -976,8 +976,11 @@ def publish_campaign_clips(
             context.close()
 
     out_path = pack_path.parent / "published_clips.json"
-    out_path.write_text(json.dumps(published_records, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[Publisher] Saved published URLs -> {out_path}")
+    if not dry_run:
+        out_path.write_text(json.dumps(published_records, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[Publisher] Saved published URLs -> {out_path}")
+    else:
+        print("[Publisher][DRY-RUN] Skipped writing published_clips.json.")
     return published_records
 
 
