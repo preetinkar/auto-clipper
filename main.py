@@ -65,6 +65,7 @@ def main() -> int:
         mark_campaign_processed,
     )
     from agents.editor import run_editor
+    from agents.growth_strategist import optimize_plan_file
     from agents.source_resolver import mark_video_processed, resolve_source_video
     from agents.campaign_joiner import join_campaign
     from agents.publisher import publish_campaign_clips
@@ -171,6 +172,12 @@ def main() -> int:
                 source_url=source_video["url"],
                 campaign_brief=brief_dict,
                 workspace=str(task.work_dir),
+                target_platforms=allowed_platforms,
+            )
+
+            optimize_plan_file(
+                Path(analyst_output["plan_path"]),
+                campaign_brief=brief_dict,
                 target_platforms=allowed_platforms,
             )
 
