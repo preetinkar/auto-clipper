@@ -279,6 +279,15 @@ def _upload_youtube_short(
                 f"YouTube logged-out hai (landed on {page.url}). Pehle `python -m agents.publisher --login` chalao."
             )
 
+        if dry_run:
+            if "#" in description and not re.search(r"#\w+", description):
+                raise RuntimeError("YouTube description mein valid hashtags missing hain.")
+            print(
+                f"[Publisher][YT][DRY-RUN] Quota-safe check OK (no Studio upload): "
+                f"{video_path.name} | Title='{title[:50]}' | Desc={len(description)}c"
+            )
+            return f"dry-run://youtube/{video_path.stem}"
+
         file_input = page.locator("input[type='file']")
         if file_input.count() == 0:
             upload_btn = page.locator(
@@ -896,6 +905,8 @@ def publish_campaign_clips(
         except Exception:
             pass
 
+    yt_limit_hit = False
+
     published_records: list[dict] = []
 
     with sync_playwright() as pw:
@@ -917,25 +928,38 @@ def publish_campaign_clips(
                 yt_title = clip.get("youtube_title") or clip.get("title") or video_file.stem
                 yt_desc = clip.get("youtube_description") or clip.get("description") or yt_title
 
-                prev_rec = existing_by_file.get(str(video_file)) or {}
-                urls_by_platform: dict[str, str] = dict(prev_rec.get("urls") or {})
+                prev_urls = {
+                    k: v
+                    for k, v in (existing_by_file.get(str(video_file), {}).get("urls") or {}).items()
+                    if v and not str(v).startswith("dry-run://")
+                }
+                urls_by_platform: dict[str, str] = dict(prev_urls)
 
-                if "youtube" in targets and not urls_by_platform.get("youtube", "").startswith("http"):
-                    try:
-                        urls_by_platform["youtube"] = _upload_youtube_short(
-                            context, video_file, yt_title, yt_desc, dry_run=dry_run
-                        )
-                    except Exception as e:
-                        print(f"[Publisher][YT] Upload failed for {video_file.name}: {e}")
+                if "youtube" in targets and not yt_limit_hit:
+                    if urls_by_platform.get("youtube") and not dry_run:
+                        print(f"[Publisher][YT] Already published, skipping: {video_file.name}")
+                    else:
+                        try:
+                            urls_by_platform["youtube"] = _upload_youtube_short(
+                                context, video_file, yt_title, yt_desc, dry_run=dry_run
+                            )
+                        except Exception as e:
+                            print(f"[Publisher][YT] Upload failed for {video_file.name}: {e}")
+                            if "daily upload limit" in str(e).lower():
+                                yt_limit_hit = True
+                                print("[Publisher][YT] Daily limit hit — baaki clips ke liye YouTube skip kar raha hun.")
 
-                if "instagram" in targets and not urls_by_platform.get("instagram", "").startswith("http"):
-                    try:
-                        ig_caption = _build_instagram_caption(clip, pack)
-                        urls_by_platform["instagram"] = _upload_instagram_reel(
-                            context, video_file, ig_caption, dry_run=dry_run
-                        )
-                    except Exception as e:
-                        print(f"[Publisher][IG] Upload failed for {video_file.name}: {e}")
+                if "instagram" in targets:
+                    if urls_by_platform.get("instagram") and not dry_run:
+                        print(f"[Publisher][IG] Already published, skipping: {video_file.name}")
+                    else:
+                        try:
+                            ig_caption = _build_instagram_caption(clip, pack)
+                            urls_by_platform["instagram"] = _upload_instagram_reel(
+                                context, video_file, ig_caption, dry_run=dry_run
+                            )
+                        except Exception as e:
+                            print(f"[Publisher][IG] Upload failed for {video_file.name}: {e}")
 
                 published_records.append(
                     {
