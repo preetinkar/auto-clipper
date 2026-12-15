@@ -65,6 +65,17 @@ def join_campaign(
             page.goto(campaign_url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(4500)
 
+            # 0. Login check: agar Sign in / Log in button dikh raha hai toh aage mat badho
+            login_re = re.compile(r"^(log\s*in|sign\s*in|sign\s*in\s*with\s*whop|continue\s*with\s*whop)$", re.I)
+            for frame in _iter_frames(page):
+                login_btn = frame.get_by_role("button", name=login_re)
+                login_link = frame.get_by_role("link", name=login_re)
+                if (login_btn.count() > 0 and login_btn.first.is_visible()) or (
+                    login_link.count() > 0 and login_link.first.is_visible()
+                ):
+                    print("[Joiner] ContentRewards logged-out hai! Pehle `python setup_login.py` mein Tab 2 login karo.")
+                    return {"status": "not_logged_in", "button": ""}
+
             # 1. Check agar already joined ho (Submit button visible hai)
             for frame in _iter_frames(page):
                 already = frame.get_by_role("button", name=ALREADY_JOINED_RE)

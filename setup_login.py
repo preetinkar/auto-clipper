@@ -21,11 +21,13 @@ def main() -> None:
             ],
         )
         page = context.pages[0] if context.pages else context.new_page()
-        page.goto("https://whop.com/login", wait_until="domcontentloaded")
+        page.goto("https://whop.com/contentrewards/exp_rcUANsVWH01aPZ/app/", wait_until="domcontentloaded")
 
-        print("1. Open browser mein Whop login karo.")
-        print("2. Login hone ke baad dashboard/content-rewards load hone do.")
-        input("3. Done hone par yahan ENTER dabao (browser khud close ho jayega)... ")
+        # Tab 2: ContentRewards direct login ke liye
+        cr_page = context.new_page()
+        cr_page.goto("https://contentrewards.com/c/campaigns/43c7d7af-dc09-44cd-a88a-72dfc9d61a30", wait_until="domcontentloaded")
+
+        input("\nTab 1 (Whop) aur Tab 2 (ContentRewards -> Sign in with Whop) dono mein login karo, phir YAHAN Enter dabao...")
 
         try:
             context.storage_state(path=str(PROFILE_DIR / "state.json"))
