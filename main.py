@@ -66,6 +66,9 @@ def main() -> int:
     )
     from agents.editor import run_editor
     from agents.source_resolver import mark_video_processed, resolve_source_video
+    from agents.campaign_joiner import join_campaign
+    from agents.publisher import publish_campaign_clips
+    from agents.campaign_submitter import submit_published_clips
 
     parser = argparse.ArgumentParser(description="Find Whop clipping campaigns and generate Shorts.")
     parser.add_argument("--url", default=None, help="Specific Whop campaign URL (optional)")
@@ -86,6 +89,10 @@ def main() -> int:
         action="store_true",
         help="Do not delete downloaded source video/audio after clips are rendered",
     )
+    parser.add_argument("--auto-join", action="store_true", help="Auto join campaign before processing")
+    parser.add_argument("--auto-publish", action="store_true", help="Auto publish clips to platforms")
+    parser.add_argument("--auto-submit", action="store_true", help="Auto submit published URLs to Whop")
+    parser.add_argument("--dry-run", action="store_true", help="Dry run for join/publish/submit")
     args = parser.parse_args()
 
     work_root = ROOT / args.work
@@ -141,6 +148,12 @@ def main() -> int:
         print(f"Watermark : {brief.required_overlay_or_watermark}")
 
         try:
+            # 1) Auto join (before source resolve)
+            if args.auto_join:
+                join_res = join_campaign(brief.campaign_url, headless=args.headless, dry_run=args.dry_run)
+                if join_res.get("status") == "not_found":
+                    print("[Main] Join button nahi mila, manual check required.")
+
             # 2. Source Video Resolve (Auto ya manual override)
             if args.source and idx == 1:
                 source_video = {
@@ -201,6 +214,22 @@ def main() -> int:
             if source_video.get("video_id"):
                 mark_video_processed(source_video["video_id"])
             mark_campaign_processed(brief.campaign_url)
+
+            # 3) Publish + Submit
+            if args.auto_publish:
+                published = publish_campaign_clips(
+                    pack_path,
+                    requested_platforms=allowed_platforms,
+                    headless=args.headless,
+                    dry_run=args.dry_run,
+                )
+                if args.auto_submit and published:
+                    submit_published_clips(
+                        brief.campaign_url,
+                        pack_path.parent / "published_clips.json",
+                        headless=args.headless,
+                        dry_run=args.dry_run,
+                    )
 
             # Sirf tab delete karo jab final clips successfully output mein ban chuke hon
             if not args.keep_source and final_items:
