@@ -52,11 +52,6 @@ class CampaignBrief(BaseModel):
     allows_youtube_shorts: bool
     allows_instagram_reels: bool
     accepted_platforms: list[str]  # e.g. ["YouTube Shorts", "Instagram Reels", "TikTok"]
-    # --- Naye geo & external link fields ---
-    audience_geo_restriction: str = "Unspecified"  # e.g. "US/UK/EU only", "Worldwide", "Tier-1 only"
-    is_worldwide_eligible: bool = True             # False agar strict US/UK/EU/Tier-1 audience mandatory ho
-    external_guideline_links: list[str] = []       # Google Docs / Notion / Drive doc links
-    drive_asset_links: list[str] = []              # Google Drive folders/files jahan source clips pade hon
     payout_summary: str
     budget_status: str
     min_duration_sec: int
@@ -65,6 +60,11 @@ class CampaignBrief(BaseModel):
     source_urls: list[str]
     content_rules: list[str]
     forbidden_rules: list[str]
+    # --- Naye geo & external link fields ---
+    audience_geo_restriction: str = "Unspecified"  # e.g. "US/UK/EU only", "Worldwide", "Tier-1 only"
+    is_worldwide_eligible: bool = True             # False agar strict US/UK/EU/Tier-1 audience mandatory ho
+    external_guideline_links: list[str] = []       # Google Docs / Notion / Drive doc links
+    drive_asset_links: list[str] = []              # Google Drive folders/files jahan source clips pade hon
     required_hashtags: list[str]
     required_overlay_or_watermark: str
     deadline: str
