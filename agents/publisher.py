@@ -149,6 +149,69 @@ def _extract_youtube_url(page: Page) -> str:
     return ""
 
 
+def _clear_youtube_overlays(page: Page, timeout_sec: float = 12.0) -> None:
+    """YouTube Studio ke upload modal par aane wale popups/scrims ko dismiss aur wait karta hai."""
+    dismiss_re = re.compile(r"^(got it|dismiss|not now|skip|ok|continue|close)$", re.I)
+    deadline = time.time() + timeout_sec
+
+    while time.time() < deadline:
+        # 1. Kisi open sub-dialog / tooltip ke dismiss button ko click karo (main upload dialog ke close ko mat chhedo)
+        popups = page.locator(
+            "tp-yt-paper-dialog[aria-hidden='false'], "
+            "ytcp-feature-discovery-dialog, "
+            "ytcp-confirmation-dialog, "
+            "ytcp-dialog:not(#dialog)"
+        )
+        clicked = False
+        for i in range(min(popups.count(), 4)):
+            dlg = popups.nth(i)
+            if not dlg.is_visible():
+                continue
+            snippet = " ".join((dlg.inner_text() or "").split())[:140]
+            if snippet:
+                print(f"[Publisher][YT] Overlay detected: {snippet}")
+            btn = dlg.get_by_role("button", name=dismiss_re).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(force=True)
+                page.wait_for_timeout(600)
+                clicked = True
+                break
+
+        # 2. Check karo ki upload dialog ka scrim aur iron-backdrop ab clear hai ya nahi
+        scrim = page.locator("div.dialog-scrim.ytcp-uploads-dialog").first
+        backdrop = page.locator("tp-yt-iron-overlay-backdrop.opened").first
+        scrim_blocking = False
+        if scrim.count() > 0 and scrim.is_visible():
+            try:
+                pe = scrim.evaluate("el => getComputedStyle(el).pointerEvents")
+                op = float(scrim.evaluate("el => getComputedStyle(el).opacity") or "0")
+                scrim_blocking = pe != "none" and op > 0.01
+            except Exception:
+                scrim_blocking = True
+
+        backdrop_blocking = backdrop.count() > 0 and backdrop.is_visible()
+        if not scrim_blocking and not backdrop_blocking:
+            return
+
+        if not clicked:
+            page.wait_for_timeout(500)
+
+
+def _focus_yt_textbox(page: Page, box) -> None:
+    """Scrim clear karke textbox ko reliably focus karta hai."""
+    _clear_youtube_overlays(page, timeout_sec=10.0)
+    box.wait_for(state="visible", timeout=20000)
+    box.scroll_into_view_if_needed()
+    try:
+        box.click(timeout=5000)
+    except Exception:
+        # Agar ghost scrim pointer-event intercept kar raha ho toh JS focus + force click fallback
+        _clear_youtube_overlays(page, timeout_sec=5.0)
+        box.evaluate("el => el.focus()")
+        box.click(force=True)
+    page.wait_for_timeout(300)
+
+
 def _upload_youtube_short(
     context: BrowserContext,
     video_path: Path,
@@ -189,41 +252,51 @@ def _upload_youtube_short(
         file_input.first.set_input_files(str(video_path.resolve()))
         page.wait_for_timeout(4000)
 
-        # 2. Title & Description fill (multiline-safe + hashtag/mention verification)
-        textboxes = page.locator("div#textbox[contenteditable='true']")
-        textboxes.nth(0).wait_for(state="visible", timeout=25000)
+        # 2. Title & Description fill (overlay-safe + exact selectors)
+        _clear_youtube_overlays(page, timeout_sec=12.0)
 
-        textboxes.nth(0).click()
+        title_box = page.locator(
+            "#title-textarea div#textbox[contenteditable='true'], "
+            "div#textbox[aria-label*='title' i]"
+        ).first
+        desc_box = page.locator(
+            "#description-textarea div#textbox[contenteditable='true'], "
+            "div#textbox[aria-label*='Tell viewers' i]"
+        ).first
+
+        _focus_yt_textbox(page, title_box)
         page.keyboard.press("Control+A")
         page.keyboard.press("Backspace")
         page.keyboard.insert_text(title[:95])
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(500)
 
-        if textboxes.count() > 1:
-            desc_box = textboxes.nth(1)
-            desc_box.click()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
-            page.wait_for_timeout(300)
+        _focus_yt_textbox(page, desc_box)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.wait_for_timeout(300)
 
-            for idx_line, line in enumerate(description[:4500].replace("\r\n", "\n").split("\n")):
-                if line:
-                    page.keyboard.insert_text(line)
-                    page.wait_for_timeout(120)
-                    if "#" in line or "@" in line:
+        lines = description[:4500].replace("\r\n", "\n").split("\n")
+        for idx_line, line in enumerate(lines):
+            if line:
+                page.keyboard.insert_text(line)
+                page.wait_for_timeout(120)
+                # Sirf tab Escape dabao jab @/# autocomplete dropdown sach mein khula ho
+                if "#" in line or "@" in line:
+                    dropdown = page.locator("ytcp-mention-suggestions, tp-yt-iron-dropdown:not([aria-hidden='true'])").first
+                    if dropdown.count() > 0 and dropdown.is_visible():
                         page.keyboard.press("Escape")
                         page.wait_for_timeout(120)
-                if idx_line < len(description[:4500].replace("\r\n", "\n").split("\n")) - 1:
-                    page.keyboard.press("Enter")
-                    page.wait_for_timeout(80)
+            if idx_line < len(lines) - 1:
+                page.keyboard.press("Enter")
+                page.wait_for_timeout(80)
 
-            page.wait_for_timeout(600)
-            actual_yt_desc = (desc_box.inner_text() or "").strip()
-            if "#" in description and "#" not in actual_yt_desc:
-                raise RuntimeError(
-                    f"YouTube description box mein hashtags verify nahi hue (aborting). Box text: {actual_yt_desc[:120]!r}"
-                )
-            print(f"[Publisher][YT] Title & Description verified ({len(actual_yt_desc)} chars)")
+        page.wait_for_timeout(600)
+        actual_yt_desc = (desc_box.inner_text() or "").strip()
+        if "#" in description and "#" not in actual_yt_desc:
+            raise RuntimeError(
+                f"YouTube description box mein hashtags verify nahi hue (aborting). Box text: {actual_yt_desc[:120]!r}"
+            )
+        print(f"[Publisher][YT] Title & Description verified ({len(actual_yt_desc)} chars)")
 
         # 3. Made for kids = No
         not_for_kids = page.locator("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']")
