@@ -475,30 +475,25 @@ def _select_instagram_original_crop(page: Page) -> None:
 
 
 def _fill_instagram_caption(page: Page, caption_box, caption: str) -> str:
-    """Lexical caption box mein Shift+Enter + insert_text se safely caption/hashtags fill aur verify karta hai."""
+    """Lexical caption box mein bina Escape dabaye safely caption, @mention aur hashtags fill & verify karta hai."""
     caption_box.wait_for(state="visible", timeout=20000)
     caption_box.click()
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(400)
 
-    # Clear existing text if any
     page.keyboard.press("Control+A")
     page.keyboard.press("Backspace")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(250)
 
     lines = caption.replace("\r\n", "\n").split("\n")
     for idx, line in enumerate(lines):
         if line:
             page.keyboard.insert_text(line)
-            page.wait_for_timeout(150)
-            # Agar # ya @ autocomplete dropdown khula ho toh Escape se band karo
-            if "#" in line or "@" in line:
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(150)
+            page.wait_for_timeout(120)
         if idx < len(lines) - 1:
             page.keyboard.press("Shift+Enter")
             page.wait_for_timeout(80)
 
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(700)
     actual_text = (caption_box.inner_text() or "").strip()
 
     # Fallback agar insert_text Lexical box mein register na hua ho
@@ -507,12 +502,9 @@ def _fill_instagram_caption(page: Page, caption_box, caption: str) -> str:
         caption_box.click()
         page.keyboard.press("Control+A")
         page.keyboard.press("Backspace")
-        page.evaluate(
-            "(txt) => navigator.clipboard.writeText(txt)",
-            caption,
-        )
+        page.evaluate("(txt) => navigator.clipboard.writeText(txt)", caption)
         page.keyboard.press("Control+V")
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(900)
         actual_text = (caption_box.inner_text() or "").strip()
 
     if "#" not in actual_text:
@@ -588,9 +580,20 @@ def _upload_instagram_reel(
             print(f"[Publisher][IG][DRY-RUN] Form verified (not clicking Share): {video_path.name}")
             return "DRY_RUN_INSTAGRAM_URL"
 
-        # Share click karo
-        share_btn = page.get_by_role("button", name=re.compile(r"^share$", re.I)).first
-        share_btn.click(timeout=20000)
+        # Safety: agar kabhi 'Discard post?' popup dikh jaye toh pehle Cancel dabao
+        discard_dlg = page.locator("div[role='dialog']:has-text('Discard post')").first
+        if discard_dlg.count() > 0 and discard_dlg.is_visible():
+            cancel_btn = discard_dlg.get_by_role("button", name=re.compile(r"^cancel$", re.I)).first
+            if cancel_btn.count() > 0 and cancel_btn.is_visible():
+                cancel_btn.click()
+                page.wait_for_timeout(500)
+
+        share_btn = page.locator(
+            "div[role='dialog'] div[role='button']:text-is('Share'), "
+            "div[role='dialog'] button:text-is('Share')"
+        ).first
+        share_btn.wait_for(state="visible", timeout=20000)
+        share_btn.click()
         print(f"[Publisher][IG] Uploading & processing Reel: {video_path.name} (waiting up to 5 min)...")
 
         # Full upload + IG server processing complete hone tak poll karo
