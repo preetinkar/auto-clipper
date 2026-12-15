@@ -323,8 +323,12 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
     else:
         _log("[Main] submission_pack.json already growth_optimized (use --force-optimize to regenerate).")
 
-    # 6. Publish to YouTube / Instagram
+    # 6. Publish to YouTube / Instagram (auto-respects Scout's YT/IG routing)
     requested_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    recommended = [p.strip().lower() for p in (brief.get("recommended_platforms") or []) if p.strip()]
+    if recommended and not args.resume:
+        requested_platforms = [p for p in requested_platforms if p in recommended]
+        _log(f"[Main] Smart platform route ({brief.get('audience_geo', 'Worldwide')}) -> {requested_platforms}")
     published_path = out_dir / "published_clips.json"
 
     if args.auto_publish:
