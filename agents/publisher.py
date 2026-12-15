@@ -68,21 +68,43 @@ def _upload_youtube_short(
     """YouTube Studio mein Short upload karke public URL return karta hai."""
     page = context.new_page()
     try:
-        page.goto("https://studio.youtube.com", wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(4000)
+        # Direct upload shortcut: Studio khol kar seedha upload dialog open karta hai
+        page.goto("https://www.youtube.com/upload", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(5000)
 
-        # Create -> Upload videos
-        page.locator("#create-icon, ytcp-button#create-icon").first.click(timeout=20000)
-        page.wait_for_timeout(1000)
-        page.locator("tp-yt-paper-item#text-item-0").first.click(timeout=15000)
-        page.wait_for_timeout(1500)
+        current_url = page.url.lower()
+        if "accounts.google.com" in current_url or "signin" in current_url:
+            raise RuntimeError(
+                f"YouTube logged-out hai (landed on {page.url}). Pehle `python -m agents.publisher --login` chalao."
+            )
+
+        file_input = page.locator("input[type='file']")
+
+        # Fallback: agar upload dialog auto-open nahi hua toh Create/Upload button click karo
+        if file_input.count() == 0:
+            upload_btn = page.locator(
+                "#upload-icon, #create-icon, ytcp-button#create-icon, button[aria-label='Create'], button:has-text('Create')"
+            )
+            if upload_btn.count() == 0:
+                raise RuntimeError(
+                    f"Upload/Create button nahi mila (URL: {page.url} | Title: {page.title()}). "
+                    "Check karo YouTube channel bana hua hai aur Welcome popup band hai."
+                )
+            upload_btn.first.click(timeout=15000)
+            page.wait_for_timeout(1200)
+
+            menu_upload = page.locator("tp-yt-paper-item#text-item-0, tp-yt-paper-item:has-text('Upload videos')")
+            if menu_upload.count() > 0 and menu_upload.first.is_visible():
+                menu_upload.first.click(timeout=15000)
+                page.wait_for_timeout(1500)
 
         # File select
-        page.locator("input[type='file']").set_input_files(str(video_path.resolve()))
+        file_input.first.set_input_files(str(video_path.resolve()))
         page.wait_for_timeout(5000)
 
         # Title & Description fill
         textboxes = page.locator("div#textbox[contenteditable='true']")
+        textboxes.nth(0).wait_for(state="visible", timeout=20000)
         textboxes.nth(0).click()
         page.keyboard.press("Control+A")
         page.keyboard.type(title[:95], delay=15)
@@ -98,7 +120,7 @@ def _upload_youtube_short(
             not_for_kids.first.click()
 
         # Draft video URL yahin side panel mein mil jata hai
-        link_el = page.locator("a.style-scope.ytcp-video-info[href*='youtu']")
+        link_el = page.locator("a.style-scope.ytcp-video-info[href*='youtu'], a[href*='youtu.be']")
         video_url = ""
         if link_el.count() > 0:
             video_url = (link_el.first.get_attribute("href") or "").strip()
@@ -119,7 +141,6 @@ def _upload_youtube_short(
         page.locator("#done-button").click(timeout=15000)
         page.wait_for_timeout(5000)
 
-        # Post-publish dialog se final URL confirm karo
         if not video_url:
             share_link = page.locator("a[href*='youtu.be'], a[href*='youtube.com/shorts']")
             if share_link.count() > 0:
