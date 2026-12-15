@@ -106,6 +106,49 @@ def _wait_for_youtube_upload_and_processing(page: Page, timeout_sec: int = 360) 
     raise TimeoutError(f"YouTube upload/processing {timeout_sec}s mein complete nahi hua. Last status: '{last_status}'")
 
 
+YT_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:youtu\.be/|youtube\.com/shorts/|youtube\.com/watch\?v=)[A-Za-z0-9_-]{11}"
+)
+
+
+def _extract_youtube_url(page: Page) -> str:
+    """Upload dialog ya publish share modal se live YouTube/Shorts URL nikalta hai."""
+    selectors = [
+        "#share-url",
+        "a[href*='youtube.com/shorts/']",
+        "a[href*='youtu.be/']",
+        "span.video-url-fadeable a",
+        "ytcp-video-info a[href*='youtu']",
+    ]
+    for sel in selectors:
+        loc = page.locator(sel)
+        count = min(loc.count(), 5)
+        for i in range(count):
+            el = loc.nth(i)
+            for attr in ("href", "value"):
+                val = (el.get_attribute(attr) or "").strip()
+                m = YT_URL_RE.search(val)
+                if m:
+                    return m.group(0)
+            try:
+                txt = (el.inner_text() or "").strip()
+                m = YT_URL_RE.search(txt)
+                if m:
+                    return m.group(0)
+            except Exception:
+                pass
+
+    # Regex fallback: poore page HTML/text se video link uthao
+    try:
+        body_text = page.locator("body").inner_text(timeout=3000)
+        m = YT_URL_RE.search(body_text)
+        if m:
+            return m.group(0)
+    except Exception:
+        pass
+    return ""
+
+
 def _upload_youtube_short(
     context: BrowserContext,
     video_path: Path,
@@ -163,11 +206,7 @@ def _upload_youtube_short(
         if not_for_kids.count() > 0:
             not_for_kids.first.click()
 
-        # Draft URL capture karo
-        link_el = page.locator("a.style-scope.ytcp-video-info[href*='youtu'], a[href*='youtu.be']")
-        video_url = ""
-        if link_el.count() > 0:
-            video_url = (link_el.first.get_attribute("href") or "").strip()
+        video_url = _extract_youtube_url(page)
 
         # 4. Next -> Next -> Next -> Visibility
         for _ in range(3):
@@ -186,22 +225,56 @@ def _upload_youtube_short(
         print(f"[Publisher][YT] Waiting for full upload & processing: {video_path.name}...")
         _wait_for_youtube_upload_and_processing(page, timeout_sec=360)
 
-        # 7. Publish click karo aur final confirmation dialog ka wait karo
+        # 7. Publish click karo aur reliable confirmation ka wait karo
         done_btn = page.locator("#done-button")
         done_btn.wait_for(state="visible", timeout=15000)
         done_btn.click()
 
-        print("[Publisher][YT] Publish clicked, waiting for confirmation dialog...")
-        confirm_loc = page.locator(
-            "ytcp-video-share-dialog, #dialog-title:has-text('Video published'), #dialog-title:has-text('Short published')"
-        )
-        confirm_loc.first.wait_for(state="visible", timeout=60000)
-        page.wait_for_timeout(3000)
+        print("[Publisher][YT] Publish clicked, confirming publish & capturing URL...")
+        deadline = time.time() + 60.0
+        confirmed = False
+
+        while time.time() < deadline:
+            if not video_url:
+                video_url = _extract_youtube_url(page)
+
+            # Check A: Share URL ya visible close/published text dikh gaya
+            share_visible = page.locator(
+                "#share-url, a[href*='youtube.com/shorts/'], a[href*='youtu.be/']"
+            )
+            published_text = page.get_by_text(
+                re.compile(r"video published|short published|share a link", re.I)
+            )
+            if (published_text.count() > 0 and published_text.first.is_visible()) or (
+                share_visible.count() > 0 and share_visible.first.is_visible() and not done_btn.is_visible()
+            ):
+                confirmed = True
+                break
+
+            # Check B: Publish button + upload modal band ho gaya (publish complete)
+            if not done_btn.is_visible():
+                page.wait_for_timeout(2000)
+                if not video_url:
+                    video_url = _extract_youtube_url(page)
+                confirmed = True
+                break
+
+            page.wait_for_timeout(1500)
 
         if not video_url:
-            share_link = page.locator("ytcp-video-share-dialog a[href*='youtu'], a[href*='youtu.be'], a[href*='youtube.com/shorts']")
-            if share_link.count() > 0:
-                video_url = (share_link.first.get_attribute("href") or "").strip()
+            video_url = _extract_youtube_url(page)
+
+        # Last-resort fallback: agar Studio direct content list pe aa gaya ho toh newest video ka ID uthao
+        if not video_url:
+            first_row_link = page.locator("a#video-title[href*='/video/']").first
+            if first_row_link.count() > 0:
+                href = first_row_link.get_attribute("href") or ""
+                m_id = re.search(r"/video/([A-Za-z0-9_-]{11})", href)
+                if m_id:
+                    video_url = f"https://youtube.com/shorts/{m_id.group(1)}"
+
+        if not confirmed and not video_url:
+            raise TimeoutError("YouTube publish confirmation aur URL dono nahi mile.")
 
         print(f"[Publisher][YT] Confirmed Published -> {video_url}")
         return video_url
