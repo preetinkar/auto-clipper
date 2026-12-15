@@ -1,46 +1,27 @@
-"""Agent 2.5 - Deep Transcript Growth Strategist (Gemini + Automatic Groq Fallback).
-
-Features:
-- 30s HTTP timeout & fast-fail on 429 quota limits (never hangs silently).
-- Zero-quota YouTube @handle extraction via yt-dlp from source_url.
-- Deep per-clip spoken transcript analysis -> separate YouTube Shorts & Instagram Reels copy.
-- Automatic fallback to Groq (llama-3.3-70b-versatile) when Gemini hits 429 RESOURCE_EXHAUSTED.
-- Auto-detects non-empty clip arrays (fixes clips: [] schema mismatch) + disk recovery.
+"""Agent 2.5 - Deep Transcript Growth Strategist (Multi-Tier Gemini -> Groq Router).
 
 Standalone run:
-    python -m agents.growth_strategist --pack "output/<id>/submission_pack.json"
-Optional flags:
-    python -m agents.growth_strategist --pack "output/<id>/submission_pack.json" --ig-handle "@guillaumedulude"
+    python -m agents.growth_strategist --pack "output/43c7d7af-dc09-44cd-a88a-72dfc9d61a30/submission_pack.json"
+Optional manual handle override:
+    python -m agents.growth_strategist --pack "output/.../submission_pack.json" --ig-handle "@handle" --no-search
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import time
 from pathlib import Path
 
 import yt_dlp
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from groq import Groq
 from pydantic import BaseModel
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-GROQ_FALLBACK_MODEL = "llama-3.3-70b-versatile"
+from agents.llm_router import generate_structured, get_gemini_chain
 
-NON_CHAT_HINTS = (
-    "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
-    "embed", "rerank", "moderation", "audio", "speech", "compound",
-)
-PREFERRED_MODEL_HINTS = (
-    "llama-4-maverick", "llama-4-scout", "gpt-oss-120b",
-    "qwen", "kimi", "llama-3.3", "llama", "deepseek", "gpt-oss-20b",
-)
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class CreatorHandles(BaseModel):
@@ -63,147 +44,8 @@ class PlatformClipCopy(BaseModel):
     applied_tricks: list[str]
 
 
-class PlatformCopyPlan(BaseModel):
-    clips: list[PlatformClipCopy]
-
-
 def _log(msg: str) -> None:
     print(msg, flush=True)
-
-
-def _make_gemini_client() -> genai.Client:
-    """90-second HTTP timeout taaki 3 transcripts ke analysis par 504 na aaye."""
-    try:
-        return genai.Client(http_options=types.HttpOptions(timeout=90_000))
-    except Exception:
-        return genai.Client()
-
-
-def _is_quota_error(err: Exception) -> bool:
-    msg = str(err)
-    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower()
-
-
-def _generate_gemini(
-    client: genai.Client,
-    model_name: str,
-    contents: str,
-    config: types.GenerateContentConfig,
-):
-    """503/504 spikes par retry karta hai, 429 quota limit par turant fail-fast karta hai."""
-    last_err: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
-        except Exception as e:
-            last_err = e
-            if _is_quota_error(e):
-                raise
-            msg = str(e)
-            if any(code in msg for code in ("503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED")):
-                wait_sec = 2 ** attempt
-                _log(f"[GrowthStrategist] Gemini transient error ({attempt}/3), retrying in {wait_sec}s...")
-                time.sleep(wait_sec)
-                continue
-            raise
-    raise last_err or RuntimeError("Gemini call failed.")
-
-
-def _get_live_groq_models(groq_client: Groq) -> list[str]:
-    """Account par currently active Groq chat models fetch karke best-first rank karta hai."""
-    env_model = (os.getenv("GROQ_MODEL") or "").strip()
-    candidates: list[str] = [env_model] if env_model else []
-
-    try:
-        live = groq_client.models.list().data or []
-        chat_ids = [
-            m.id for m in live
-            if getattr(m, "id", None)
-            and getattr(m, "active", True)
-            and not any(bad in m.id.lower() for bad in NON_CHAT_HINTS)
-        ]
-
-        def _rank(mid: str) -> tuple[int, str]:
-            low = mid.lower()
-            for idx, hint in enumerate(PREFERRED_MODEL_HINTS):
-                if hint in low:
-                    return (idx, mid)
-            return (len(PREFERRED_MODEL_HINTS), mid)
-
-        for mid in sorted(chat_ids, key=_rank):
-            if mid not in candidates:
-                candidates.append(mid)
-    except Exception as e:
-        _log(f"[GrowthStrategist] Could not list Groq models ({e}).")
-
-    if not candidates:
-        raise RuntimeError("Groq account par koi active chat model nahi mila.")
-    return candidates[:4]
-
-
-def _extract_json_block(raw: str) -> str:
-    txt = raw.strip()
-    if txt.startswith("```"):
-        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.I).strip()
-    start = txt.find("{")
-    end = txt.rfind("}")
-    return txt[start : end + 1] if start != -1 and end != -1 else txt
-
-
-def _generate_copy_via_groq(prompt: str) -> tuple[PlatformCopyPlan, str]:
-    """Account ke live active Groq chat models mein se working model auto-pick karke JSON banwata hai."""
-    groq_client = Groq()
-    models_to_try = _get_live_groq_models(groq_client)
-
-    schema_instruction = """
-Return ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):
-{
-  "clips": [
-    {
-      "clip_index": 0,
-      "content_analysis": "2 sentences analyzing hook and emotional trigger",
-      "target_keywords": ["keyword 1", "keyword 2", "keyword 3", "keyword 4"],
-      "youtube_title": "Punchy SEO title under 58 chars",
-      "youtube_description": "Line 1 takeaway\\nLine 2 comment question\\nCredit: @handle\\n#shorts #tag1 #tag2 #tag3",
-      "youtube_hashtags": ["#shorts", "#tag1", "#tag2", "#tag3"],
-      "instagram_caption": "Line 1 scroll-stopping hook\\nLine 2 save/comment CTA\\nCredit: @handle\\n#reels #tag1 #tag2 #tag3 #tag4 #tag5",
-      "instagram_hashtags": ["#reels", "#tag1", "#tag2", "#tag3", "#tag4", "#tag5"],
-      "pinned_comment": "Short engaging comment to pin",
-      "applied_tricks": ["trick 1", "trick 2"]
-    }
-  ]
-}
-"""
-    last_err: Exception | None = None
-    for model_id in models_to_try:
-        _log(f"[GrowthStrategist] Switching to Groq fallback ({model_id})...")
-        try:
-            completion = groq_client.chat.completions.create(
-                model=model_id,
-                temperature=0.45,
-                response_format={"type": "json_object"},
-                timeout=60.0,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are an elite short-form viral retention strategist and SEO copywriter. Always output valid JSON matching the requested schema.",
-                    },
-                    {"role": "user", "content": f"{prompt}\n\n{schema_instruction}"},
-                ],
-            )
-            raw = _extract_json_block(completion.choices[0].message.content or "")
-            if not raw:
-                raise RuntimeError("Empty JSON response.")
-            return PlatformCopyPlan.model_validate_json(raw), model_id
-        except Exception as e:
-            last_err = e
-            _log(f"[GrowthStrategist] Groq model '{model_id}' failed ({str(e)[:120]}), trying next...")
-
-    raise last_err or RuntimeError("Saare live Groq fallback models fail ho gaye.")
 
 
 def _infer_creator_name(creator_name: str, campaign_name: str) -> str:
@@ -250,8 +92,8 @@ def _clean_tags(tags: list[str]) -> list[str]:
     return out
 
 
-def _extract_yt_handle_from_source(work_dir: Path | None) -> tuple[str, str]:
-    """Zero-quota: analysis_meta.json ke YouTube source_url se yt-dlp ke through official @handle aur IG link nikalta hai."""
+def _extract_handles_from_source(work_dir: Path | None) -> tuple[str, str]:
+    """Zero-quota: source YouTube URL se yt-dlp ke through official YT @handle aur IG link nikalta hai."""
     if not work_dir or not work_dir.exists():
         return "", ""
     meta_file = work_dir / "analysis_meta.json"
@@ -264,14 +106,13 @@ def _extract_yt_handle_from_source(work_dir: Path | None) -> tuple[str, str]:
         if not source_url or "youtu" not in source_url.lower():
             return "", ""
 
-        _log(f"[GrowthStrategist] Fetching official channel handle via yt-dlp (zero AI quota)...")
+        _log("[GrowthStrategist] Fetching official handles via yt-dlp (zero AI quota)...")
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as ydl:
             info = ydl.extract_info(source_url, download=False) or {}
 
         yt_handle = _normalize_handle(
             info.get("uploader_id") or info.get("uploader_url") or info.get("channel_url") or ""
         )
-        # Video description mein aksar creator ka official Instagram link hota hai
         desc = info.get("description") or ""
         ig_handle = ""
         m_ig = re.search(r"instagram\.com/([A-Za-z0-9._]+)", desc, re.I)
@@ -285,8 +126,6 @@ def _extract_yt_handle_from_source(work_dir: Path | None) -> tuple[str, str]:
 
 
 def _resolve_creator_handles(
-    client: genai.Client,
-    model_name: str,
     creator_name: str,
     campaign_name: str,
     work_dir: Path | None = None,
@@ -294,45 +133,48 @@ def _resolve_creator_handles(
     existing_ig_handle: str = "",
     use_search: bool = True,
 ) -> CreatorHandles:
-    """Stage 1: yt-dlp (zero quota) + optional Gemini Search se official IG & YT @handles verify karta hai."""
     display = _infer_creator_name(creator_name, campaign_name)
     yt_known = _normalize_handle(existing_yt_handle)
     ig_known = _normalize_handle(existing_ig_handle)
 
-    # 1. Zero-quota check: YouTube source video metadata & description
     if not yt_known or not ig_known:
-        yt_from_vid, ig_from_vid = _extract_yt_handle_from_source(work_dir)
-        yt_known = yt_known or yt_from_vid
-        ig_known = ig_known or ig_from_vid
+        yt_vid, ig_vid = _extract_handles_from_source(work_dir)
+        yt_known = yt_known or yt_vid
+        ig_known = ig_known or ig_vid
 
-    # 2. Agar koi handle abhi bhi missing hai toh Gemini Search try karo (429 pe turant skip)
     if use_search and (not yt_known or not ig_known):
-        _log(f"[GrowthStrategist] Stage 1: Checking missing handle(s) via Gemini Search for '{display}'...")
-        try:
-            search_res = _generate_gemini(
-                client,
-                model_name,
-                contents=(
-                    f'Find the official Instagram username (instagram.com/<user>) and YouTube handle '
-                    f'(youtube.com/@<handle>) for "{display}" ({campaign_name}). '
-                    f"Reply with exact URLs/handles only."
-                ),
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                    temperature=0.0,
-                ),
-            )
-            txt = search_res.text or ""
-            if not ig_known:
-                m_ig = re.search(r"instagram\.com/([A-Za-z0-9._]+)", txt, re.I)
-                if m_ig and m_ig.group(1).lower() not in {"p", "reel", "reels", "explore"}:
-                    ig_known = f"@{m_ig.group(1)}"
-            if not yt_known:
-                m_yt = re.search(r"youtube\.com/@([A-Za-z0-9._-]+)", txt, re.I)
-                if m_yt:
-                    yt_known = f"@{m_yt.group(1)}"
-        except Exception as e:
-            _log(f"[GrowthStrategist] Gemini Search skipped (quota/network): {str(e)[:120]}")
+        _log(f"[GrowthStrategist] Checking missing handle(s) via Gemini Search for '{display}'...")
+        for search_model in get_gemini_chain(use_lite_before_groq=True):
+            client = genai.Client(http_options=types.HttpOptions(timeout=20_000))
+            try:
+                res = client.models.generate_content(
+                    model=search_model,
+                    contents=(
+                        f'Find official Instagram URL ([instagram.com/](https://instagram.com/)<user>) and YouTube handle '
+                        f'([youtube.com/](https://youtube.com/)@<handle>) for "{display}" ({campaign_name}). Reply with exact URLs/handles only.'
+                    ),
+                    config=types.GenerateContentConfig(
+                        tools=[types.Tool(google_search=types.GoogleSearch())],
+                        temperature=0.0,
+                    ),
+                )
+                txt = res.text or ""
+                if not ig_known:
+                    m_ig = re.search(r"instagram\.com/([A-Za-z0-9._]+)", txt, re.I)
+                    if m_ig and m_ig.group(1).lower() not in {"p", "reel", "reels", "explore"}:
+                        ig_known = f"@{m_ig.group(1)}"
+                if not yt_known:
+                    m_yt = re.search(r"youtube\.com/@([A-Za-z0-9._-]+)", txt, re.I)
+                    if m_yt:
+                        yt_known = f"@{m_yt.group(1)}"
+                break
+            except Exception as e:
+                _log(f"[GrowthStrategist] Search on {search_model} skipped: {str(e)[:100]}")
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     handles = CreatorHandles(
         display_name=display,
@@ -386,7 +228,7 @@ def _slice_transcript(segments: list[dict], start: float | None, end: float | No
         for s in segments
         if float(s.get("end", 0)) >= float(start) - 1.0 and float(s.get("start", 0)) <= float(end) + 1.0
     ]
-    return " ".join(l for l in lines if l)[:1800]
+    return " ".join(l for l in lines if l)[:1200]
 
 
 def _find_clip_keys(pack: dict) -> list[str]:
@@ -452,10 +294,11 @@ def _ensure_mention_and_tags(
     return body
 
 
-def _print_preview(clips: list[dict], engine_used: str) -> None:
-    _log(f"\n================ [GrowthStrategist] GENERATED COPY ({engine_used}) ================")
+def _print_preview(clips: list[dict], engines_label: str) -> None:
+    _log(f"\n================ [GrowthStrategist] GENERATED COPY ({engines_label}) ================")
     for i, c in enumerate(clips, start=1):
         _log(f"\n--- Clip {i}: {Path(c.get('file', f'clip_{i}')).name} ---")
+        _log(f"Engine    : {c.get('growth_engine', '')}")
         _log(f"Analysis  : {c.get('content_analysis', '')}")
         _log(f"YT Title  : {c.get('youtube_title', '')}")
         _log(f"YT Desc   :\n{c.get('youtube_description', '')}")
@@ -469,10 +312,9 @@ def optimize_clips_metadata(
     campaign_brief: dict,
     work_dir: Path | None = None,
     target_platforms: list[str] | None = None,
-    model_name: str = DEFAULT_GEMINI_MODEL,
     use_search: bool = True,
 ) -> tuple[list[dict], CreatorHandles]:
-    """Deep per-clip transcript analysis -> tailored YT Shorts & IG Reels copy (Gemini + Groq fallback)."""
+    """Per-clip deep transcript analysis via Best Gemini -> Lite -> Groq router."""
     load_dotenv(ROOT / ".env")
     if not clips:
         raise RuntimeError("Optimize karne ke liye koi clip nahi mili.")
@@ -486,12 +328,7 @@ def optimize_clips_metadata(
     forbidden_rules = merged_brief.get("forbidden_rules") or []
     content_rules = merged_brief.get("content_rules") or []
 
-    client = _make_gemini_client()
-
-    # Stage 1: Official Creator Handles (yt-dlp first -> Gemini Search if needed)
     handles = _resolve_creator_handles(
-        client=client,
-        model_name=model_name,
         creator_name=creator_name,
         campaign_name=campaign_name,
         work_dir=work_dir,
@@ -500,98 +337,69 @@ def optimize_clips_metadata(
         use_search=use_search,
     )
 
-    # Stage 2: Load exact spoken transcript for every clip
-    enriched_clips = []
-    transcripts_found = 0
-    for idx, clip in enumerate(clips):
-        plan_match = plan_clips[idx] if idx < len(plan_clips) else {}
-        start = clip.get("start", plan_match.get("start"))
-        end = clip.get("end", plan_match.get("end"))
-        transcript = _slice_transcript(segments, start, end)
-        if transcript:
-            transcripts_found += 1
-
-        enriched_clips.append(
-            {
-                "clip_index": idx,
-                "current_title": clip.get("title", ""),
-                "hook": clip.get("hook") or plan_match.get("hook", ""),
-                "reason": clip.get("reason") or plan_match.get("reason", ""),
-                "spoken_transcript": transcript or "(No transcript available; use title/hook/reason)",
-            }
-        )
-
-    prompt = f"""
-You are a senior short-form retention strategist, SEO copywriter, and viral growth editor for YouTube Shorts and Instagram Reels.
-Read EACH clip's actual spoken transcript below and write custom, high-retention metadata specifically tailored to what is said in that clip. NEVER write generic filler captions.
-
-Campaign: {campaign_name}
-Creator Name: {handles.display_name}
-Verified Instagram Handle: {handles.instagram_handle or 'None (credit creator by name)'}
-Verified YouTube Handle: {handles.youtube_handle or 'None (credit creator by name)'}
-Campaign Rules: {content_rules or 'None'}
-MANDATORY Campaign Hashtags (MUST appear verbatim in BOTH YT & IG): {required_tags or 'None'}
-Forbidden Rules: {forbidden_rules or 'None'}
-
-Clips With Spoken Transcripts:
-{json.dumps(enriched_clips, indent=2, ensure_ascii=False)}
-
-Requirements for EACH clip (`clip_index` 0 to {len(clips) - 1}):
-1. `content_analysis`: 2 crisp sentences explaining the exact hook, emotional trigger, and why viewers will rewatch or comment on THIS clip.
-2. `target_keywords`: 4-6 real search phrases viewers type on YouTube/Instagram for this exact clip's topic.
-3. `youtube_title`: Max 58 chars. Front-load searchable topic keyword + curiosity gap. Natural English, zero ALL-CAPS spam.
-4. `youtube_description`:
-   - Line 1: Keyword-rich 1-2 sentence takeaway directly referencing the clip's insight.
-   - Line 2: Specific comment-bait question tied directly to the clip's topic.
-   - Line 3: Creator credit (`Credit: {handles.youtube_handle}` if handle exists, else `Credit: {handles.display_name}`).
-   - Line 4: ALL mandatory campaign hashtags + 4-5 targeted YouTube hashtags (MUST include `#shorts`, creator tag, and specific niche topic tags).
-5. `youtube_hashtags`: Exact list of 4-6 hashtags used in `youtube_description` (each starting with `#`).
-6. `instagram_caption`:
-   - Line 1 (above the fold): Scroll-stopping hook/bold claim straight from the clip's transcript.
-   - Line 2: Actionable takeaway + save/share or debate trigger question.
-   - Line 3: Creator mention (`Credit: {handles.instagram_handle}` if handle exists, else `Credit: {handles.display_name}`).
-   - Line 4: ALL mandatory campaign hashtags + 6-8 targeted niche/topic/creator hashtags (MUST include `#reels` + topic-specific tags; NO spammy #fyp/#foryou).
-7. `instagram_hashtags`: Exact list of 6-8 hashtags used in `instagram_caption` (each starting with `#`).
-8. `pinned_comment`: 1 sharp, relatable comment to pin right after posting to trigger replies.
-9. `applied_tricks`: 2-3 specific growth tricks applied to this clip.
-"""
-
-    _log(
-        f"[GrowthStrategist] Stage 2-3: Analyzing {len(clips)} clip(s) "
-        f"({transcripts_found}/{len(clips)} transcripts loaded)..."
-    )
-
-    engine_used = f"Gemini ({model_name})"
-    try:
-        res = _generate_gemini(
-            client,
-            model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=PlatformCopyPlan,
-                temperature=0.5,
-            ),
-        )
-        if not res.text:
-            raise RuntimeError("Gemini ne empty response return kiya.")
-        plan = PlatformCopyPlan.model_validate_json(res.text)
-    except Exception as e:
-        _log(f"[GrowthStrategist] Gemini unavailable ({str(e)[:120]}).")
-        plan, groq_model = _generate_copy_via_groq(prompt)
-        engine_used = f"Groq ({groq_model})"
-
-    if not plan.clips:
-        raise RuntimeError("LLM ne 0 optimized clips return kiye — aborting.")
-
-    by_idx = {item.clip_index: item for item in plan.clips}
     updated: list[dict] = []
+    engines_used: list[str] = []
 
     for idx, orig in enumerate(clips):
-        opt = by_idx.get(idx) or by_idx.get(idx + 1) or (plan.clips[idx] if idx < len(plan.clips) else None)
-        if not opt:
-            raise RuntimeError(f"Clip {idx} ke liye LLM ne copy return nahi ki.")
+        plan_match = plan_clips[idx] if idx < len(plan_clips) else {}
+        start = orig.get("start", plan_match.get("start"))
+        end = orig.get("end", plan_match.get("end"))
+        transcript = _slice_transcript(segments, start, end)
 
+        clip_payload = {
+            "clip_index": idx,
+            "current_title": orig.get("title", ""),
+            "hook": orig.get("hook") or plan_match.get("hook", ""),
+            "reason": orig.get("reason") or plan_match.get("reason", ""),
+            "spoken_transcript": transcript or "(No transcript available; use title/hook/reason)",
+        }
+
+        single_prompt = f"""
+You are a senior short-form retention strategist, SEO copywriter, and viral growth editor for YouTube Shorts and Instagram Reels.
+Read THIS clip's spoken transcript and engineer custom, high-retention metadata specifically for what is said. NEVER use generic filler.
+
+Campaign: {campaign_name}
+Creator: {handles.display_name}
+Verified IG Handle: {handles.instagram_handle or 'None (credit by name)'}
+Verified YT Handle: {handles.youtube_handle or 'None (credit by name)'}
+Campaign Rules: {content_rules or 'None'}
+MANDATORY Hashtags (MUST appear verbatim in BOTH YT & IG): {required_tags or 'None'}
+Forbidden Rules: {forbidden_rules or 'None'}
+
+Clip Data:
+{json.dumps(clip_payload, indent=2, ensure_ascii=False)}
+
+Requirements (set `clip_index` to {idx}):
+1. `content_analysis`: 2 crisp sentences on the exact hook, emotional trigger, and why viewers rewatch or comment.
+2. `target_keywords`: 4-5 real search phrases viewers type for this clip's topic.
+3. `youtube_title`: Max 58 chars. Front-load searchable keyword + strong curiosity gap. Zero ALL-CAPS spam.
+4. `youtube_description`:
+   - Line 1: Keyword-rich 1-2 sentence takeaway directly referencing the clip's insight.
+   - Line 2: Specific comment-bait question tied to the clip.
+   - Line 3: `Credit: {handles.youtube_handle or handles.display_name}`
+   - Line 4: ALL mandatory hashtags + 4-5 targeted YouTube hashtags (MUST include `#shorts`, creator tag, and topic tags).
+5. `youtube_hashtags`: Exact list of 4-6 `#` hashtags used in `youtube_description`.
+6. `instagram_caption`:
+   - Line 1 (above the fold): Scroll-stopping hook straight from the transcript.
+   - Line 2: Actionable takeaway + save/share or debate trigger question.
+   - Line 3: `Credit: {handles.instagram_handle or handles.display_name}`
+   - Line 4: ALL mandatory hashtags + 6-8 targeted niche/topic/creator hashtags (MUST include `#reels`; NO spam like #fyp/#foryou).
+7. `instagram_hashtags`: Exact list of 6-8 `#` hashtags used in `instagram_caption`.
+8. `pinned_comment`: 1 sharp, relatable comment to pin right after posting.
+9. `applied_tricks`: 2-3 concrete growth tricks used for this clip.
+"""
+
+        _log(f"[GrowthStrategist] Analyzing clip {idx + 1}/{len(clips)} (transcript={'yes' if transcript else 'no'})...")
+        opt, engine_used = generate_structured(
+            single_prompt,
+            PlatformClipCopy,
+            temperature=0.5,
+            use_lite_before_groq=True,
+            timeout_ms=60_000,
+            system_prompt="You are an elite short-form viral retention strategist and SEO copywriter. Output valid JSON only.",
+        )
+
+        engines_used.append(engine_used)
         yt_tags = _clean_tags(required_tags + opt.youtube_hashtags)
         ig_tags = _clean_tags(required_tags + opt.instagram_hashtags)
 
@@ -634,8 +442,25 @@ Requirements for EACH clip (`clip_index` 0 to {len(clips) - 1}):
             }
         )
 
-    _print_preview(updated, engine_used)
+    _print_preview(updated, ", ".join(dict.fromkeys(engines_used)))
     return updated, handles
+
+
+def optimize_plan_file(
+    plan_path: Path,
+    campaign_brief: dict,
+    target_platforms: list[str] | None = None,
+) -> Path:
+    data = json.loads(plan_path.read_text(encoding="utf-8"))
+    clips, _ = optimize_clips_metadata(
+        data.get("clips") or [],
+        campaign_brief=campaign_brief,
+        work_dir=plan_path.parent,
+        target_platforms=target_platforms,
+    )
+    data["clips"] = clips
+    plan_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return plan_path
 
 
 def optimize_submission_pack(
@@ -644,7 +469,6 @@ def optimize_submission_pack(
     yt_handle: str = "",
     use_search: bool = True,
 ) -> Path:
-    """submission_pack.json ko in-place upgrade karta hai (auto-detects clips key + disk fallback)."""
     load_dotenv(ROOT / ".env")
     pack = json.loads(pack_path.read_text(encoding="utf-8"))
     inferred_work_dir = ROOT / "work" / pack_path.parent.name
@@ -692,7 +516,7 @@ def optimize_submission_pack(
 
 def main() -> None:
     load_dotenv(ROOT / ".env")
-    parser = argparse.ArgumentParser(description="Deep transcript Growth Strategist (Gemini + Groq fallback).")
+    parser = argparse.ArgumentParser(description="Deep transcript Growth Strategist (Multi-tier Gemini -> Groq).")
     parser.add_argument("--pack", type=Path, required=True, help="Path to submission_pack.json")
     parser.add_argument("--ig-handle", default="", help="Optional manual Instagram @handle override")
     parser.add_argument("--yt-handle", default="", help="Optional manual YouTube @handle override")
