@@ -394,6 +394,219 @@ def _upload_instagram_reel(
 
 
 
+YT_ID_RE = re.compile(r"(?:youtu\.be/|youtube\.com/shorts/|youtube\.com/watch\?v=|/video/)([A-Za-z0-9_-]{11})")
+
+
+def _extract_yt_id(url: str) -> str:
+    m = YT_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _type_multiline(page: Page, text: str) -> None:
+    """Contenteditable box mein emojis aur line breaks cleanly paste karta hai."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            page.keyboard.insert_text(line)
+        if idx < len(lines) - 1:
+            page.keyboard.press("Enter")
+
+
+def _get_recent_studio_video_ids(page: Page, max_count: int = 12) -> list[str]:
+    """YouTube Studio -> Content -> Shorts tab se latest uploaded video IDs nikalta hai."""
+    page.goto("https://studio.youtube.com", wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(4500)
+
+    if "accounts.google.com" in page.url.lower() or "signin" in page.url.lower():
+        raise RuntimeError("YouTube logged-out hai. Pehle `python -m agents.publisher --login` chalao.")
+
+    # Left sidebar -> Content
+    content_nav = page.locator("#menu-item-1, a[href*='/videos']").first
+    content_nav.wait_for(state="visible", timeout=20000)
+    content_nav.click()
+    page.wait_for_timeout(3500)
+
+    # Shorts tab pe switch karo (agar visible ho)
+    shorts_tab = page.locator("#video-list-shorts-tab, tp-yt-paper-tab:has-text('Shorts')").first
+    if shorts_tab.count() > 0 and shorts_tab.is_visible():
+        shorts_tab.click()
+        page.wait_for_timeout(3000)
+
+    ids: list[str] = []
+    links = page.locator("a[href*='/video/']")
+    for i in range(min(links.count(), 60)):
+        href = links.nth(i).get_attribute("href") or ""
+        vid = _extract_yt_id(href)
+        if vid and vid not in ids:
+            ids.append(vid)
+        if len(ids) >= max_count:
+            break
+    return ids
+
+
+def _edit_youtube_video_details(
+    page: Page,
+    video_id: str,
+    title: str,
+    description: str,
+    dry_run: bool = False,
+) -> str:
+    """Ek existing YouTube video ka Title aur Description update karke Save karta hai."""
+    edit_url = f"https://studio.youtube.com/video/{video_id}/edit"
+    if f"/video/{video_id}/edit" not in page.url:
+        page.goto(edit_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(3500)
+
+    textboxes = page.locator("div#textbox[contenteditable='true']")
+    textboxes.nth(0).wait_for(state="visible", timeout=20000)
+
+    # Title update
+    textboxes.nth(0).click()
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    page.keyboard.insert_text(title[:95])
+    page.wait_for_timeout(400)
+
+    # Description update
+    if textboxes.count() > 1:
+        textboxes.nth(1).click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        _type_multiline(page, description[:4500])
+        page.wait_for_timeout(600)
+
+    short_url = f"https://youtube.com/shorts/{video_id}"
+    if dry_run:
+        print(f"[Publisher][YT-Edit][DRY-RUN] Ready to save ({short_url}) -> '{title[:60]}'")
+        return short_url
+
+    save_btn = page.locator("ytcp-button#save, #save").first
+    save_btn.wait_for(state="visible", timeout=15000)
+    if (save_btn.get_attribute("aria-disabled") or "").lower() == "true":
+        print(f"[Publisher][YT-Edit] Already up-to-date -> {short_url}")
+        return short_url
+
+    save_btn.click()
+    # Save complete hone ka wait (Save button wapas disabled ya toast dikhne tak)
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        if (save_btn.get_attribute("aria-disabled") or "").lower() == "true":
+            break
+        toast = page.get_by_text(re.compile(r"changes saved", re.I))
+        if toast.count() > 0 and toast.first.is_visible():
+            break
+        page.wait_for_timeout(1000)
+
+    print(f"[Publisher][YT-Edit] Updated & Saved -> {short_url}")
+    return short_url
+
+
+def update_youtube_captions(
+    pack_path: Path,
+    profile_dir: Path = SOCIAL_PROFILE_DIR,
+    headless: bool = False,
+    dry_run: bool = False,
+) -> list[dict]:
+    """Existing uploaded YouTube Shorts ke Title/Description update karta hai aur URLs published_clips.json mein save karta hai."""
+    if not (profile_dir / "Default").exists():
+        raise FileNotFoundError("Social login nahi mila. Pehle `python -m agents.publisher --login` chalao.")
+
+    pack = json.loads(pack_path.read_text(encoding="utf-8"))
+    clips = pack.get("clips") or []
+    out_path = pack_path.parent / "published_clips.json"
+
+    # Purane published_clips.json ko preserve karo (taaki Instagram URLs na udein)
+    existing_by_file: dict[str, dict] = {}
+    if out_path.exists():
+        try:
+            for rec in json.loads(out_path.read_text(encoding="utf-8")):
+                existing_by_file[str(Path(rec.get("file", "")))] = rec
+        except Exception:
+            pass
+
+    target_by_filename = {Path(c["file"]).name.lower(): c for c in clips if c.get("file")}
+    matched_ids: dict[str, str] = {}
+
+    # 1. Pehle existing published_clips.json se koi already known YT URL uthao
+    for c in clips:
+        rec = existing_by_file.get(str(Path(c["file"]))) or {}
+        vid = _extract_yt_id((rec.get("urls") or {}).get("youtube", ""))
+        if vid:
+            matched_ids[Path(c["file"]).name.lower()] = vid
+
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(
+            str(profile_dir),
+            headless=headless,
+            viewport={"width": 1280, "height": 900},
+            ignore_default_args=["--enable-automation"],
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            page = context.new_page()
+
+            # 2. Jin clips ka URL missing hai, unhe Studio ke recent Shorts mein filename se dhundho
+            missing = [fn for fn in target_by_filename if fn not in matched_ids]
+            if missing:
+                print(f"[Publisher][YT-Edit] Searching YouTube Studio for {len(missing)} uploaded clip(s)...")
+                recent_ids = _get_recent_studio_video_ids(page, max_count=max(10, len(clips) * 3))
+                for vid in recent_ids:
+                    if len(matched_ids) == len(target_by_filename):
+                        break
+                    if vid in matched_ids.values():
+                        continue
+                    page.goto(f"https://studio.youtube.com/video/{vid}/edit", wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(3000)
+                    body_low = (page.locator("body").inner_text(timeout=5000) or "").lower()
+                    for fn in list(missing):
+                        if fn in body_low:
+                            matched_ids[fn] = vid
+                            missing.remove(fn)
+                            print(f"[Publisher][YT-Edit] Matched {fn} -> https://youtube.com/shorts/{vid}")
+                            break
+
+            # 3. Har matched clip ka naya title + description save karo
+            updated_records: list[dict] = []
+            for c in clips:
+                file_path = Path(c["file"])
+                fn = file_path.name.lower()
+                rec = existing_by_file.get(str(file_path)) or {
+                    "file": str(file_path),
+                    "title": c.get("title") or file_path.stem,
+                    "urls": {},
+                }
+                rec["title"] = c.get("title") or rec.get("title")
+                rec.setdefault("urls", {})
+
+                vid = matched_ids.get(fn)
+                if not vid:
+                    print(f"[Publisher][YT-Edit] Studio mein match nahi mila: {file_path.name}")
+                    updated_records.append(rec)
+                    continue
+
+                try:
+                    yt_url = _edit_youtube_video_details(
+                        page,
+                        video_id=vid,
+                        title=c.get("title") or file_path.stem,
+                        description=c.get("description") or c.get("title") or "",
+                        dry_run=dry_run,
+                    )
+                    rec["urls"]["youtube"] = yt_url
+                except Exception as e:
+                    print(f"[Publisher][YT-Edit] Failed for {file_path.name}: {e}")
+
+                updated_records.append(rec)
+        finally:
+            context.close()
+
+    if not dry_run:
+        out_path.write_text(json.dumps(updated_records, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[Publisher][YT-Edit] Updated published URLs -> {out_path}")
+    return updated_records
+
+
+
 def publish_campaign_clips(
     pack_path: Path,
     requested_platforms: list[str] | None = None,
@@ -477,6 +690,11 @@ def main() -> None:
     parser.add_argument("--pack", type=Path, help="Path to submission_pack.json")
     parser.add_argument("--platforms", default="youtube,instagram")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--update-youtube",
+        action="store_true",
+        help="Re-upload kiye bina already uploaded YouTube Shorts ke title/caption update karo",
+    )
     args = parser.parse_args()
 
     if args.login:
@@ -485,6 +703,10 @@ def main() -> None:
 
     if not args.pack or not args.pack.exists():
         raise SystemExit("--pack path required hai (ya pehle --login chalao).")
+
+    if args.update_youtube:
+        update_youtube_captions(args.pack, dry_run=args.dry_run)
+        return
 
     platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
     publish_campaign_clips(args.pack, requested_platforms=platforms, dry_run=args.dry_run)
