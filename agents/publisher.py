@@ -189,17 +189,41 @@ def _upload_youtube_short(
         file_input.first.set_input_files(str(video_path.resolve()))
         page.wait_for_timeout(4000)
 
-        # 2. Title & Description fill
+        # 2. Title & Description fill (multiline-safe + hashtag/mention verification)
         textboxes = page.locator("div#textbox[contenteditable='true']")
         textboxes.nth(0).wait_for(state="visible", timeout=25000)
+
         textboxes.nth(0).click()
         page.keyboard.press("Control+A")
-        page.keyboard.type(title[:95], delay=15)
+        page.keyboard.press("Backspace")
+        page.keyboard.insert_text(title[:95])
+        page.wait_for_timeout(400)
 
         if textboxes.count() > 1:
-            textboxes.nth(1).click()
+            desc_box = textboxes.nth(1)
+            desc_box.click()
             page.keyboard.press("Control+A")
-            page.keyboard.type(description[:4500], delay=5)
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(300)
+
+            for idx_line, line in enumerate(description[:4500].replace("\r\n", "\n").split("\n")):
+                if line:
+                    page.keyboard.insert_text(line)
+                    page.wait_for_timeout(120)
+                    if "#" in line or "@" in line:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(120)
+                if idx_line < len(description[:4500].replace("\r\n", "\n").split("\n")) - 1:
+                    page.keyboard.press("Enter")
+                    page.wait_for_timeout(80)
+
+            page.wait_for_timeout(600)
+            actual_yt_desc = (desc_box.inner_text() or "").strip()
+            if "#" in description and "#" not in actual_yt_desc:
+                raise RuntimeError(
+                    f"YouTube description box mein hashtags verify nahi hue (aborting). Box text: {actual_yt_desc[:120]!r}"
+                )
+            print(f"[Publisher][YT] Title & Description verified ({len(actual_yt_desc)} chars)")
 
         # 3. Made for kids = No
         not_for_kids = page.locator("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']")
@@ -283,35 +307,25 @@ def _upload_youtube_short(
 
 
 def _build_instagram_caption(clip: dict, pack: dict) -> str:
-    """Guarantees hook + creator mention + hashtags har Instagram Reel caption mein hon."""
-    title = (clip.get("title") or "").strip()
-    desc = (clip.get("description") or "").strip()
+    """Gemini ke dedicated Instagram caption + verified creator @mention + hashtags ready karta hai."""
+    caption = (clip.get("instagram_caption") or "").strip()
+    if not caption:
+        title = (clip.get("title") or "").strip()
+        desc = (clip.get("description") or "").strip()
+        caption = f"{title}\n\n{desc}".strip() if title and title.lower() not in desc.lower()[:120] else (desc or title)
 
-    # Duplicate title avoid karo agar description already title se shuru hoti ho
-    if title and title.lower() not in desc.lower()[:120]:
-        caption = f"{title}\n\n{desc}" if desc else title
-    else:
-        caption = desc or title
-
-    # Creator mention / credit ensure karo
-    mention = (clip.get("creator_mention") or pack.get("instagram_handle") or "").strip()
-    creator = (pack.get("creator_name") or "").strip()
+    mention = (clip.get("instagram_mention") or pack.get("instagram_handle") or "").strip()
+    creator = (clip.get("creator_name") or pack.get("creator_name") or "").strip()
     if mention and mention.lower() not in caption.lower():
         caption = f"{caption}\n\nCredit: {mention}"
     elif creator and creator.lower() not in caption.lower():
         caption = f"{caption}\n\nCredit: {creator}"
 
-    # Hashtags collect karo (mandatory + clip hashtags + creator/reels fallback)
     raw_tags: list[str] = []
     raw_tags.extend(pack.get("required_hashtags") or [])
-    raw_tags.extend(clip.get("hashtags") or [])
+    raw_tags.extend(clip.get("instagram_hashtags") or clip.get("hashtags") or [])
     if not raw_tags:
-        creator_slug = re.sub(r"[^a-zA-Z0-9]", "", creator.lower())
-        if creator_slug:
-            raw_tags.append(f"#{creator_slug}")
-        raw_tags.extend(["#reels", "#reelsinstagram", "#viral", "#explore", "#clips"])
-    elif not any("reel" in str(t).lower() for t in raw_tags):
-        raw_tags.append("#reels")
+        raw_tags = ["#reels", "#clips", "#explore"]
 
     missing_tags: list[str] = []
     seen: set[str] = set()
@@ -321,9 +335,8 @@ def _build_instagram_caption(clip: dict, pack: dict) -> str:
             continue
         if not tag.startswith("#"):
             tag = f"#{tag}"
-        low = tag.lower()
-        if low not in seen and low not in caption.lower():
-            seen.add(low)
+        if tag.lower() not in seen and tag.lower() not in caption.lower():
+            seen.add(tag.lower())
             missing_tags.append(tag)
 
     if missing_tags:
@@ -401,7 +414,17 @@ def _fill_instagram_caption(page: Page, caption_box, caption: str) -> str:
             f"Instagram caption box mein hashtags verify nahi hue (aborting Share). Box text: {actual_text[:120]!r}"
         )
 
-    print(f"[Publisher][IG] Caption + hashtags verified ({len(actual_text)} chars).")
+    expected_handles = re.findall(r"@[A-Za-z0-9._]+", caption)
+    missing_handles = [h for h in expected_handles if h.lower() not in actual_text.lower()]
+    if missing_handles:
+        raise RuntimeError(
+            f"Instagram caption box mein creator mention ({missing_handles}) verify nahi hua (aborting Share)."
+        )
+
+    print(
+        f"[Publisher][IG] Caption verified ({len(actual_text)} chars) | "
+        f"Mentions: {expected_handles or ['Name credit']} | Hashtags OK"
+    )
     return actual_text
 
 
@@ -744,15 +767,18 @@ def publish_campaign_clips(
         )
 
     pack = json.loads(pack_path.read_text(encoding="utf-8"))
+    clips = pack.get("clips") or []
 
-    # Auto-guard: agar pack abhi tak GrowthStrategist se optimize nahi hua toh pehle optimize karo
-    if not pack.get("optimized_by_growth_strategist") or any(
-        "#" not in (c.get("description") or "") for c in (pack.get("clips") or [])
+    # Guard: agar pack abhi tak GrowthStrategist se optimize nahi hua, toh pehle Gemini se upgrade karo
+    if not pack.get("growth_optimized") or not all(
+        c.get("youtube_description") and c.get("instagram_caption") for c in clips
     ):
+        print("[Publisher] Pack abhi Gemini GrowthStrategist se optimized nahi hai — auto-optimizing now...")
         from agents.growth_strategist import optimize_submission_pack
 
         optimize_submission_pack(pack_path)
         pack = json.loads(pack_path.read_text(encoding="utf-8"))
+        clips = pack.get("clips") or []
 
     targets = _resolve_target_platforms(pack, requested_platforms)
     if not targets:
@@ -791,8 +817,8 @@ def publish_campaign_clips(
                     print(f"[Publisher] Missing video file, skipping: {video_file}")
                     continue
 
-                title = clip.get("title") or video_file.stem
-                desc = clip.get("description") or title
+                yt_title = clip.get("youtube_title") or clip.get("title") or video_file.stem
+                yt_desc = clip.get("youtube_description") or clip.get("description") or yt_title
 
                 prev_rec = existing_by_file.get(str(video_file)) or {}
                 urls_by_platform: dict[str, str] = dict(prev_rec.get("urls") or {})
@@ -800,7 +826,7 @@ def publish_campaign_clips(
                 if "youtube" in targets and not urls_by_platform.get("youtube", "").startswith("http"):
                     try:
                         urls_by_platform["youtube"] = _upload_youtube_short(
-                            context, video_file, title, desc, dry_run=dry_run
+                            context, video_file, yt_title, yt_desc, dry_run=dry_run
                         )
                     except Exception as e:
                         print(f"[Publisher][YT] Upload failed for {video_file.name}: {e}")
@@ -817,7 +843,7 @@ def publish_campaign_clips(
                 published_records.append(
                     {
                         "file": str(video_file),
-                        "title": title,
+                        "title": yt_title,
                         "urls": urls_by_platform,
                     }
                 )

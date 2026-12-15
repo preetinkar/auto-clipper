@@ -1,8 +1,9 @@
-"""Agent 2 - Analyst (Download + Probe + Groq Whisper + Gemini Clip Planner).
+"""Agent 2 - Analyst (Download + Probe + Groq Whisper + Gemini Visual Fallback).
 
 Supports YouTube URLs, Google Drive links, aur local video files.
-Lambey podcasts (2+ hrs) ko automatically 90-min audio chunks mein tod kar
-Groq Whisper pe transcribe karta hai taaki 25 MB limit kabhi hit na ho.
+- Speech videos: Groq Whisper (90-min auto-chunking) -> Gemini clip plan.
+- Silent / music-only / B-roll videos: Auto visual fallback
+  (<= 20 min: 360p proxy video upload to Gemini; > 20 min: 60 timestamped keyframes).
 
 Standalone test:
     python -m agents.analyst --source "video.mp4" --workspace work/test
@@ -15,8 +16,10 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
+import cv2
 import yt_dlp
 from dotenv import load_dotenv
 from google import genai
@@ -27,6 +30,8 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parent.parent
 GROQ_MAX_MB = 24.0
 CHUNK_DURATION_SEC = 5400  # 90 min chunks (~16 MB at 24kbps mono)
+VISUAL_VIDEO_MAX_SEC = 1200.0  # <= 20 min -> 360p proxy upload; > 20 min -> keyframes
+VISUAL_MAX_KEYFRAMES = 60
 
 
 class Clip(BaseModel):
@@ -46,16 +51,42 @@ def _get_field(item, key):
     return item[key] if isinstance(item, dict) else getattr(item, key)
 
 
-def _probe_media(media_path: Path) -> tuple[float, int, int]:
-    """ffprobe se video ki duration, width, aur height verify karta hai."""
+def _generate_with_retry(
+    client: genai.Client,
+    model_name: str,
+    contents,
+    config: types.GenerateContentConfig,
+):
+    """503/429 spikes par exponential backoff ke saath retry karta hai."""
+    last_err: Exception | None = None
+    for attempt in range(1, 5):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                wait_sec = 2 ** attempt
+                print(f"[Analyst] Gemini busy ({attempt}/4), retrying in {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            raise
+    raise last_err or RuntimeError("Gemini API call failed after retries.")
+
+
+def _probe_media(media_path: Path) -> tuple[float, int, int, bool]:
+    """ffprobe se video ki duration, width, height, aur audio stream presence verify karta hai."""
     if not shutil.which("ffprobe"):
         raise RuntimeError("ffprobe system PATH mein nahi mila. FFmpeg properly install karo.")
 
     out = subprocess.run(
         [
             "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height:format=duration",
+            "-show_entries", "stream=codec_type,width,height:format=duration",
             "-of", "json",
             str(media_path),
         ],
@@ -66,16 +97,19 @@ def _probe_media(media_path: Path) -> tuple[float, int, int]:
 
     data = json.loads(out)
     streams = data.get("streams") or []
-    if not streams:
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+
+    if not video_streams:
         raise RuntimeError(f"Video stream nahi mila (file corrupted ho sakti hai): {media_path}")
 
     duration = float(data.get("format", {}).get("duration") or 0.0)
-    width = int(streams[0].get("width") or 0)
-    height = int(streams[0].get("height") or 0)
+    width = int(video_streams[0].get("width") or 0)
+    height = int(video_streams[0].get("height") or 0)
     if duration < 5.0 or width <= 0 or height <= 0:
         raise RuntimeError(f"Invalid video metadata ({duration}s, {width}x{height}): {media_path}")
 
-    return duration, width, height
+    return duration, width, height, has_audio
 
 
 def _prepare_source(source_url: str, ws: Path, slug: str) -> Path:
@@ -206,75 +240,132 @@ def _transcribe_audio(audio_path: Path, ws: Path, slug: str) -> tuple[list[dict]
     return all_words, all_segments
 
 
-def run_analyst(
-    source_url: str,
-    campaign_brief: dict,
-    workspace: str | Path = "work",
-    model_name: str = "gemini-3.8-flash",
-    target_platforms: list[str] | None = None,
-) -> dict:
-    """Source prepare -> ffprobe -> Whisper -> Gemini rule-based viral clip plan."""
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg system PATH mein nahi mila.")
-
-    ws = Path(workspace)
-    ws.mkdir(parents=True, exist_ok=True)
-
-    raw_name = campaign_brief.get("campaign_name") or "campaign"
-    slug = re.sub(r"[^a-zA-Z0-9]+", "_", raw_name).strip("_").lower()[:24] or "campaign"
-
-    # 1. Source video ready karo + ffprobe validation
-    video_path = _prepare_source(source_url, ws, slug)
-    duration, width, height = _probe_media(video_path)
-    print(f"[Analyst] Probed video: {duration:.1f}s ({width}x{height})")
-
-    # 2. Compressed 24kbps mono audio extract karo
-    audio_path = ws / f"{slug}_audio.mp3"
-    if not audio_path.exists():
-        print("[Analyst] Extracting 24kbps mono audio...")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", str(video_path),
-                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "24k",
-                str(audio_path),
-            ],
-            check=True,
-        )
-
-    # 3. Groq Whisper transcription (re-run pe cached words/segments reuse honge)
-    words_path = ws / f"{slug}_words.json"
-    segments_path = ws / f"{slug}_segments.json"
-
-    if words_path.exists() and segments_path.exists():
-        print("[Analyst] Cached transcript found, skipping Whisper API call.")
-        words_data = json.loads(words_path.read_text(encoding="utf-8"))
-        segments_data = json.loads(segments_path.read_text(encoding="utf-8"))
-    else:
-        words_data, segments_data = _transcribe_audio(audio_path, ws, slug)
-        words_path.write_text(
-            json.dumps(words_data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        segments_path.write_text(
-            json.dumps(segments_data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-
+def _has_usable_speech(words_data: list[dict], segments_data: list[dict], duration: float) -> bool:
+    """Silent videos aur music-only Whisper hallucinations ko detect karta hai."""
     if not segments_data:
-        raise RuntimeError("Transcript empty aaya — video mein speech audio nahi mila.")
+        return False
+    min_words = 12 if duration >= 45.0 else 5
+    spoken_chars = sum(len(s.get("text", "").strip()) for s in segments_data)
+    return len(words_data) >= min_words and spoken_chars >= 25
 
-    transcript_text = "\n".join(
-        f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['text']}" for s in segments_data
+
+def _plan_with_proxy_video(
+    gemini_client: genai.Client,
+    model_name: str,
+    video_path: Path,
+    ws: Path,
+    slug: str,
+    has_audio: bool,
+    visual_prompt: str,
+) -> str:
+    """360p 1fps proxy MP4 bana kar Gemini Files API se visual clip planning karwata hai."""
+    proxy_path = ws / f"{slug}_visual_proxy.mp4"
+    if not proxy_path.exists():
+        print("[Analyst] Creating lightweight 360p 1fps proxy for Gemini visual analysis...")
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", str(video_path),
+            "-vf", "scale=-2:360,fps=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
+        ]
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1"]
+        else:
+            cmd += ["-an"]
+        cmd.append(str(proxy_path))
+        subprocess.run(cmd, check=True)
+
+    print(f"[Analyst] Uploading proxy ({proxy_path.stat().st_size / (1024 * 1024):.1f} MB) to Gemini...")
+    uploaded = gemini_client.files.upload(file=str(proxy_path))
+    try:
+        deadline = time.time() + 180.0
+        while time.time() < deadline:
+            state_name = str(getattr(uploaded.state, "name", uploaded.state)).upper()
+            if state_name == "ACTIVE":
+                break
+            if state_name == "FAILED":
+                raise RuntimeError("Gemini File API video processing FAILED.")
+            time.sleep(2)
+            uploaded = gemini_client.files.get(name=uploaded.name)
+        else:
+            raise RuntimeError("Gemini File API processing timed out.")
+
+        res = _generate_with_retry(
+            gemini_client,
+            model_name,
+            contents=[uploaded, visual_prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ClipPlan,
+                temperature=0.25,
+            ),
+        )
+        if not res.text:
+            raise RuntimeError("Gemini ne visual video analysis se empty plan return kiya.")
+        return res.text
+    finally:
+        try:
+            gemini_client.files.delete(name=uploaded.name)
+        except Exception:
+            pass
+
+
+def _plan_with_keyframes(
+    gemini_client: genai.Client,
+    model_name: str,
+    video_path: Path,
+    duration: float,
+    visual_prompt: str,
+) -> str:
+    """OpenCV se up to 60 evenly-spaced timestamped keyframes nikal kar Gemini ko bhejta hai."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV se video open nahi hua: {video_path}")
+
+    num_frames = min(VISUAL_MAX_KEYFRAMES, max(12, int(duration // 5)))
+    step = duration / num_frames
+    contents: list = [visual_prompt, "\nSampled video frames with exact timestamps:"]
+
+    try:
+        for i in range(num_frames):
+            ts = round(min(duration - 0.5, (i + 0.5) * step), 1)
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                continue
+
+            h, w = frame.shape[:2]
+            if w > 480:
+                new_h = max(2, int(h * (480 / w)))
+                frame = cv2.resize(frame, (480, new_h), interpolation=cv2.INTER_AREA)
+
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if ok:
+                contents.append(f"[Timestamp: {ts:.1f}s]")
+                contents.append(types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"))
+    finally:
+        cap.release()
+
+    if len(contents) <= 2:
+        raise RuntimeError("Video se koi bhi keyframe extract nahi ho paaya.")
+
+    print(f"[Analyst] Sending {(len(contents) - 2) // 2} timestamped keyframes to {model_name}...")
+    res = _generate_with_retry(
+        gemini_client,
+        model_name,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ClipPlan,
+            temperature=0.25,
+        ),
     )
+    if not res.text:
+        raise RuntimeError("Gemini ne keyframe visual analysis se empty plan return kiya.")
+    return res.text
 
-    # 4. Gemini se campaign rules ke hisaab se clips select karwao
-    min_d = max(10, int(campaign_brief.get("min_duration_sec") or 30))
-    max_d = max(min_d + 5, int(campaign_brief.get("max_duration_sec") or 60))
-    max_clips_rule = int(campaign_brief.get("max_clips") or 0)
-    num_clips = min(max_clips_rule, 5) if max_clips_rule > 0 else 3
 
-    rules_text = "\n".join(f"- {r}" for r in (campaign_brief.get("content_rules") or []))
-    forbidden_text = "\n".join(f"- {r}" for r in (campaign_brief.get("forbidden_rules") or []))
-    hashtags_text = " ".join(campaign_brief.get("required_hashtags") or [])
+def _resolve_platforms_text(campaign_brief: dict, target_platforms: list[str] | None) -> str:
     label_map = {
         "youtube": "YouTube Shorts",
         "instagram": "Instagram Reels",
@@ -288,20 +379,96 @@ def run_analyst(
     accepted = [p.strip() for p in (campaign_brief.get("accepted_platforms") or []) if p.strip()]
 
     if chosen_labels and accepted:
-        # Sirf wahi platforms rakho jo user aur campaign dono mein common hain
         matched = [
             a for a in accepted
             if any(c.split()[0].lower() in a.lower() for c in chosen_labels)
         ]
-        effective_platforms = matched or chosen_labels
+        effective = matched or chosen_labels
     else:
-        effective_platforms = accepted or chosen_labels or ["YouTube Shorts", "Instagram Reels"]
+        effective = accepted or chosen_labels or ["YouTube Shorts", "Instagram Reels"]
 
-    platforms_text = ", ".join(effective_platforms)
+    return ", ".join(effective)
 
-    print(f"[Analyst] Planning {num_clips} clip(s) ({min_d}s-{max_d}s) with {model_name}...")
+
+def run_analyst(
+    source_url: str,
+    campaign_brief: dict,
+    workspace: str | Path = "work",
+    model_name: str = "gemini-3.8-flash",
+    target_platforms: list[str] | None = None,
+) -> dict:
+    """Source prepare -> ffprobe -> Whisper (ya Visual Fallback) -> Gemini viral clip plan."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg system PATH mein nahi mila.")
+
+    ws = Path(workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+
+    raw_name = campaign_brief.get("campaign_name") or "campaign"
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", raw_name).strip("_").lower()[:24] or "campaign"
+
+    # 1. Source video ready karo + ffprobe validation
+    video_path = _prepare_source(source_url, ws, slug)
+    duration, width, height, has_audio = _probe_media(video_path)
+    print(f"[Analyst] Probed video: {duration:.1f}s ({width}x{height}) | Audio: {has_audio}")
+
+    words_path = ws / f"{slug}_words.json"
+    segments_path = ws / f"{slug}_segments.json"
+    words_data: list[dict] = []
+    segments_data: list[dict] = []
+
+    # 2 & 3. Agar audio stream hai toh extract + Groq Whisper transcribe karo
+    if has_audio:
+        audio_path = ws / f"{slug}_audio.mp3"
+        if not audio_path.exists():
+            print("[Analyst] Extracting 24kbps mono audio...")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-i", str(video_path),
+                    "-vn", "-ac", "1", "-ar", "16000", "-b:a", "24k",
+                    str(audio_path),
+                ],
+                check=True,
+            )
+
+        if words_path.exists() and segments_path.exists():
+            print("[Analyst] Cached transcript found, skipping Whisper API call.")
+            words_data = json.loads(words_path.read_text(encoding="utf-8"))
+            segments_data = json.loads(segments_path.read_text(encoding="utf-8"))
+        else:
+            words_data, segments_data = _transcribe_audio(audio_path, ws, slug)
+            words_path.write_text(
+                json.dumps(words_data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            segments_path.write_text(
+                json.dumps(segments_data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+    else:
+        print("[Analyst] Video mein audio track nahi hai — seedha visual fallback pe ja raha hun.")
+        words_path.write_text("[]", encoding="utf-8")
+        segments_path.write_text("[]", encoding="utf-8")
+
+    # 4. Campaign rules aur platform setup
+    min_d = max(10, int(campaign_brief.get("min_duration_sec") or 30))
+    max_d = max(min_d + 5, int(campaign_brief.get("max_duration_sec") or 60))
+    max_clips_rule = int(campaign_brief.get("max_clips") or 0)
+    num_clips = min(max_clips_rule, 5) if max_clips_rule > 0 else 3
+
+    rules_text = "\n".join(f"- {r}" for r in (campaign_brief.get("content_rules") or []))
+    forbidden_text = "\n".join(f"- {r}" for r in (campaign_brief.get("forbidden_rules") or []))
+    hashtags_text = " ".join(campaign_brief.get("required_hashtags") or [])
+    platforms_text = _resolve_platforms_text(campaign_brief, target_platforms)
+
     gemini_client = genai.Client()
-    prompt = f"""
+    analysis_mode = "transcript"
+
+    if _has_usable_speech(words_data, segments_data, duration):
+        transcript_text = "\n".join(
+            f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['text']}" for s in segments_data
+        )
+        print(f"[Analyst] Planning {num_clips} clip(s) ({min_d}s-{max_d}s) via transcript ({model_name})...")
+        prompt = f"""
 You are a short-form clipping director ({platforms_text}) working on a paid Content Rewards campaign.
 Follow EVERY campaign rule strictly so the submission is never rejected.
 
@@ -320,8 +487,8 @@ Required Hashtags (include in description):
 {hashtags_text or "None"}
 
 Instructions:
-- Start right on a strong hook, bold claim, or question (skip 'um', 'so yeah' filler).
-- End cleanly on a complete thought or punchline.
+- Start right on a strong hook, hype/funny moment, bold claim, visual reveal, or question (skip slow intros or filler).
+- End cleanly on a complete thought, punchline, or payoff.
 - Timestamps must be in seconds between 0 and {duration:.1f}.
 - Title must be punchy and under 60 characters.
 - Write a ready-to-paste caption/description for {platforms_text} containing all required hashtags.
@@ -329,20 +496,68 @@ Instructions:
 Transcript:
 {transcript_text}
 """
+        response = _generate_with_retry(
+            gemini_client,
+            model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ClipPlan,
+                temperature=0.25,
+            ),
+        )
+        if not response.text:
+            raise RuntimeError("Gemini ne empty clip plan return kiya.")
+        raw_plan_json = response.text
+    else:
+        print("[Analyst] Usable speech nahi mili — switching to Gemini Visual Fallback...")
+        # Music hallucination words clear karo taaki silent/music clips pe galat captions burn na hon
+        words_path.write_text("[]", encoding="utf-8")
 
-    response = gemini_client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ClipPlan,
-            temperature=0.25,
-        ),
-    )
-    if not response.text:
-        raise RuntimeError("Gemini ne empty clip plan return kiya.")
+        visual_prompt = f"""
+You are a short-form clipping director ({platforms_text}) working on a paid Content Rewards campaign.
+This video has little or no spoken dialogue (gameplay, visual edit, B-roll, or music footage).
+Analyze the VISUALS (and music/action beats if audible) to pick the TOP {num_clips} highest-retention standalone clips.
 
-    parsed_plan = json.loads(response.text)
+Campaign: {raw_name}
+Total Source Video Duration: {duration:.1f} seconds
+Allowed Clip Duration: STRICTLY between {min_d} and {max_d} seconds each.
+
+Required Content Rules:
+{rules_text or "- High-retention visual hook, peak action, reveal, or satisfying sequence."}
+
+Forbidden Content (NEVER clip these):
+{forbidden_text or "- None specified."}
+
+Required Hashtags (include in description):
+{hashtags_text or "None"}
+
+Instructions:
+- Start immediately on eye-catching motion, visual contrast, action buildup, or a clear reveal (skip static menus/loading/intros).
+- End cleanly right after the payoff, climax, or scene cut.
+- Timestamps must be in seconds between 0 and {duration:.1f}.
+- Title must be punchy and under 60 characters.
+- Write a ready-to-paste caption/description for {platforms_text} containing all required hashtags.
+"""
+        if duration <= VISUAL_VIDEO_MAX_SEC:
+            try:
+                raw_plan_json = _plan_with_proxy_video(
+                    gemini_client, model_name, video_path, ws, slug, has_audio, visual_prompt
+                )
+                analysis_mode = "visual_video"
+            except Exception as e:
+                print(f"[Analyst] Proxy video upload failed ({e}), falling back to keyframes...")
+                raw_plan_json = _plan_with_keyframes(
+                    gemini_client, model_name, video_path, duration, visual_prompt
+                )
+                analysis_mode = "visual_keyframes"
+        else:
+            raw_plan_json = _plan_with_keyframes(
+                gemini_client, model_name, video_path, duration, visual_prompt
+            )
+            analysis_mode = "visual_keyframes"
+
+    parsed_plan = json.loads(raw_plan_json)
 
     # Safety clamp: out-of-bounds ya ultra-short clips filter/clamp karo
     valid_clips = []
@@ -366,6 +581,9 @@ Transcript:
                 "video_path": str(video_path),
                 "duration": duration,
                 "resolution": [width, height],
+                "has_audio": has_audio,
+                "analysis_mode": analysis_mode,
+                "platforms": platforms_text,
                 "clips_planned": len(valid_clips),
             },
             indent=2,
@@ -374,13 +592,14 @@ Transcript:
         encoding="utf-8",
     )
 
-    print(f"[Analyst] Done! {len(valid_clips)} clip(s) planned -> {plan_path}")
+    print(f"[Analyst] Done ({analysis_mode})! {len(valid_clips)} clip(s) planned -> {plan_path}")
     return {
         "video_id": slug,
         "video_path": str(video_path),
         "words_path": str(words_path),
         "plan_path": str(plan_path),
         "duration": duration,
+        "analysis_mode": analysis_mode,
         "required_overlay": campaign_brief.get("required_overlay_or_watermark", "None"),
     }
 
@@ -391,6 +610,11 @@ def main() -> None:
     parser.add_argument("--source", required=True, help="YouTube URL, Drive link, or local MP4")
     parser.add_argument("--workspace", default="work/manual_test", help="Working folder")
     parser.add_argument("--brief", default=None, help="Optional path to campaign_brief.json")
+    parser.add_argument(
+        "--platforms",
+        default="youtube,instagram",
+        help="Target platforms (comma-separated: youtube, instagram, tiktok)",
+    )
     args = parser.parse_args()
 
     if args.brief and Path(args.brief).exists():
@@ -405,7 +629,8 @@ def main() -> None:
             "required_hashtags": ["#shorts"],
         }
 
-    result = run_analyst(args.source, brief, workspace=args.workspace)
+    platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    result = run_analyst(args.source, brief, workspace=args.workspace, target_platforms=platforms)
     print(json.dumps(result, indent=2))
 
 
