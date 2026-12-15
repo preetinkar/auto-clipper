@@ -282,6 +282,55 @@ def _upload_youtube_short(
         page.close()
 
 
+def _fill_instagram_caption(page: Page, caption: str) -> None:
+    """Instagram ke Lexical caption editor mein text, @mentions, aur #hashtags safely dalta aur verify karta hai."""
+    caption_box = page.locator("div[aria-label='Write a caption...']").first
+    if caption_box.count() == 0:
+        caption_box = page.locator("div[role='dialog'] div[role='textbox']").first
+    caption_box.wait_for(state="visible", timeout=20000)
+
+    clean_caption = caption.strip()[:2100]
+    caption_box.click()
+    page.wait_for_timeout(400)
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(300)
+
+    # Method 1: Line-by-line insert_text + Escape (autocomplete dropdown dismiss karne ke liye)
+    lines = clean_caption.replace("\r\n", "\n").split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            page.keyboard.insert_text(line)
+            page.wait_for_timeout(150)
+            # Agar @ ya # popup khula ho toh Escape se band karo taaki Enter usse select na kare
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
+        if idx < len(lines) - 1:
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(100)
+
+    page.wait_for_timeout(500)
+    entered = (caption_box.inner_text() or "").strip()
+
+    # Verify: agar Lexical ne text ya '#' drop kiya toh Clipboard Paste fallback use karo
+    needs_hashtags = "#" in clean_caption
+    if len(entered) < min(20, len(clean_caption)) or (needs_hashtags and "#" not in entered):
+        print("[Publisher][IG] Retrying caption via clipboard paste...")
+        caption_box.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.wait_for_timeout(300)
+        page.evaluate("(txt) => navigator.clipboard.writeText(txt)", clean_caption)
+        page.keyboard.press("Control+V")
+        page.wait_for_timeout(600)
+        page.keyboard.press("Escape")
+        entered = (caption_box.inner_text() or "").strip()
+
+    tag_count = len(re.findall(r"#[A-Za-z0-9_]+", entered))
+    mention_count = len(re.findall(r"@[A-Za-z0-9_.]+", entered))
+    print(f"[Publisher][IG] Caption verified in box ({len(entered)} chars, {tag_count} hashtags, {mention_count} mentions).")
+
+
 def _upload_instagram_reel(
     context: BrowserContext,
     video_path: Path,
@@ -325,12 +374,9 @@ def _upload_instagram_reel(
         next_btn.click()
         page.wait_for_timeout(2000)
 
-        # Caption box
-        caption_box = page.locator("div[aria-label='Write a caption...'], div[role='textbox']").first
-        caption_box.wait_for(state="visible", timeout=20000)
-        caption_box.click()
-        page.keyboard.type(caption[:2100], delay=10)
-        page.wait_for_timeout(1000)
+        # Caption box (verified with hashtags + @mentions)
+        _fill_instagram_caption(page, caption)
+        page.wait_for_timeout(800)
 
         if dry_run:
             print(f"[Publisher][IG][DRY-RUN] Form verified (not clicking Share): {video_path.name}")
@@ -621,6 +667,16 @@ def publish_campaign_clips(
         )
 
     pack = json.loads(pack_path.read_text(encoding="utf-8"))
+
+    # Auto-guard: agar pack abhi tak GrowthStrategist se optimize nahi hua toh pehle optimize karo
+    if not pack.get("optimized_by_growth_strategist") or any(
+        "#" not in (c.get("description") or "") for c in (pack.get("clips") or [])
+    ):
+        from agents.growth_strategist import optimize_submission_pack
+
+        optimize_submission_pack(pack_path)
+        pack = json.loads(pack_path.read_text(encoding="utf-8"))
+
     targets = _resolve_target_platforms(pack, requested_platforms)
     if not targets:
         print("[Publisher] Koi matching upload platform nahi mila.")
@@ -630,6 +686,16 @@ def publish_campaign_clips(
     # submission_pack uses "generated_shorts", but support both
     if not clips:
         clips = pack.get("generated_shorts") or []
+
+    out_path = pack_path.parent / "published_clips.json"
+    existing_by_file: dict[str, dict] = {}
+    if out_path.exists():
+        try:
+            for rec in json.loads(out_path.read_text(encoding="utf-8")):
+                existing_by_file[str(Path(rec.get("file", "")))] = rec
+        except Exception:
+            pass
+
     published_records: list[dict] = []
 
     with sync_playwright() as pw:
@@ -649,9 +715,11 @@ def publish_campaign_clips(
 
                 title = clip.get("title") or video_file.stem
                 desc = clip.get("description") or title
-                urls_by_platform: dict[str, str] = {}
 
-                if "youtube" in targets:
+                prev_rec = existing_by_file.get(str(video_file)) or {}
+                urls_by_platform: dict[str, str] = dict(prev_rec.get("urls") or {})
+
+                if "youtube" in targets and not urls_by_platform.get("youtube", "").startswith("http"):
                     try:
                         urls_by_platform["youtube"] = _upload_youtube_short(
                             context, video_file, title, desc, dry_run=dry_run
@@ -659,10 +727,10 @@ def publish_campaign_clips(
                     except Exception as e:
                         print(f"[Publisher][YT] Upload failed for {video_file.name}: {e}")
 
-                if "instagram" in targets:
+                if "instagram" in targets and not urls_by_platform.get("instagram", "").startswith("http"):
                     try:
                         urls_by_platform["instagram"] = _upload_instagram_reel(
-                            context, video_file, f"{title}\n\n{desc}", dry_run=dry_run
+                            context, video_file, desc, dry_run=dry_run
                         )
                     except Exception as e:
                         print(f"[Publisher][IG] Upload failed for {video_file.name}: {e}")

@@ -287,6 +287,7 @@ def optimize_submission_pack(pack_path: Path, force_refresh: bool = False) -> Pa
         target_platforms=pack.get("accepted_platforms"),
         force_refresh=force_refresh,
     )
+    pack["optimized_by_growth_strategist"] = True
     pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[GrowthStrategist] Updated submission pack -> {pack_path}")
     return pack_path
