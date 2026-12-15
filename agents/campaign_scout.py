@@ -16,6 +16,7 @@ import argparse
 import json
 import re
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -51,6 +52,11 @@ class CampaignBrief(BaseModel):
     allows_youtube_shorts: bool
     allows_instagram_reels: bool
     accepted_platforms: list[str]  # e.g. ["YouTube Shorts", "Instagram Reels", "TikTok"]
+    # --- Naye geo & external link fields ---
+    audience_geo_restriction: str = "Unspecified"  # e.g. "US/UK/EU only", "Worldwide", "Tier-1 only"
+    is_worldwide_eligible: bool = True             # False agar strict US/UK/EU/Tier-1 audience mandatory ho
+    external_guideline_links: list[str] = []       # Google Docs / Notion / Drive doc links
+    drive_asset_links: list[str] = []              # Google Drive folders/files jahan source clips pade hon
     payout_summary: str
     budget_status: str
     min_duration_sec: int
@@ -74,6 +80,81 @@ class CampaignBrief(BaseModel):
 
 class _CandidateList(BaseModel):
     campaign_urls: list[str]
+
+
+GUIDELINE_DOMAINS = (
+    "docs.google.com",
+    "drive.google.com",
+    "notion.site",
+    "notion.so",
+)
+
+
+def _extract_external_links(page) -> list[str]:
+    """Campaign page ke saare Google Docs / Drive / Notion URLs nikalta hai."""
+    try:
+        raw_links = page.evaluate(
+            """() => Array.from(document.querySelectorAll('a[href]'))
+                .map(a => a.href)
+                .filter(Boolean)"""
+        )
+    except Exception:
+        raw_links = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for url in raw_links or []:
+        low = str(url).lower()
+        if any(dom in low for dom in GUIDELINE_DOMAINS) and url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out[:6]
+
+
+def _fetch_google_doc_text(url: str) -> str:
+    """Public Google Doc ya Sheet ko direct text/csv export karke padhta hai."""
+    m_doc = re.search(r"docs\.google\.com/document/d/([A-Za-z0-9_-]+)", url)
+    m_sheet = re.search(r"docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)", url)
+    export_url = ""
+    if m_doc:
+        export_url = f"https://docs.google.com/document/d/{m_doc.group(1)}/export?format=txt"
+    elif m_sheet:
+        export_url = f"https://docs.google.com/spreadsheets/d/{m_sheet.group(1)}/export?format=csv"
+    else:
+        return ""
+
+    try:
+        req = urllib.request.Request(export_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text" in ctype or "csv" in ctype:
+                return resp.read(150_000).decode("utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _read_external_guidelines(context, urls: list[str]) -> str:
+    """Drive / Docs / Notion links ka text collect karke LLM ke liye combine karta hai."""
+    chunks: list[str] = []
+    for url in urls:
+        text = _fetch_google_doc_text(url)
+
+        # Agar Google Drive folder/viewer, Notion, ya private Doc ho toh logged-in browser tab mein padho
+        if not text:
+            tab = context.new_page()
+            try:
+                tab.goto(url, wait_until="domcontentloaded", timeout=25000)
+                tab.wait_for_timeout(3500)
+                text = (tab.locator("body").inner_text(timeout=5000) or "").strip()
+            except Exception as e:
+                print(f"[Scout] Could not read external link {url}: {str(e)[:80]}")
+            finally:
+                tab.close()
+
+        if text:
+            chunks.append(f"--- EXTERNAL LINK: {url} ---\n{text[:4000]}")
+
+    return "\n\n".join(chunks)
 
 
 @dataclass
@@ -207,7 +288,7 @@ class CampaignScout:
 
                 for idx, url in enumerate(urls_to_check, start=1):
                     print(f"[CampaignScout] ({idx}/{len(urls_to_check)}) Reading: {url}")
-                    brief = self._read_campaign(page, url, platforms)
+                    brief = self._read_campaign(page, url, platforms, context)
                     if brief:
                         briefs.append(brief)
                         print(
@@ -395,12 +476,19 @@ Links:
         page: Page,
         url: str,
         allowed_platforms: list[str],
+        context=None,
     ) -> CampaignBrief | None:
         """Ek campaign page khol kar Gemini se strict CampaignBrief banata hai."""
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page_data = self._extract_page_content(page)
-            return self._parse_rules_with_gemini(page_data, allowed_platforms)
+            external_links = _extract_external_links(page)
+            external_text = ""
+            if context is not None and external_links:
+                external_text = _read_external_guidelines(context, external_links)
+            return self._parse_rules_with_gemini(
+                page_data, allowed_platforms, external_links, external_text
+            )
         except Exception as e:
             print(f"   -> Skipped ({url}): {e}")
             return None
@@ -409,6 +497,8 @@ Links:
         self,
         page_data: dict,
         allowed_platforms: list[str],
+        external_links: list[str] | None = None,
+        external_text: str = "",
     ) -> CampaignBrief:
         label_map = {
             "youtube": "YouTube Shorts",
@@ -439,6 +529,10 @@ Rules for extraction:
 10. Note any mandatory logo, handle, or watermark overlay in `required_overlay_or_watermark` (else "None").
 11. Keep `campaign_url` equal to the actual campaign page URL ({page_data['url']}).
 12. If `is_suitable = false`, clearly state why in `rejection_reason` (else "").
+13. Fill `audience_geo_restriction`, `is_worldwide_eligible`, `external_guideline_links`, and `drive_asset_links` per the CRITICAL GEO-RESTRICTION CHECK above.
+
+Campaign URL: {page_data['url']}
+External Links Found: {external_links or []}
 
 Page URL: {page_data['url']}
 Page Heading: {page_data['title']}
@@ -448,6 +542,16 @@ Visible Page Text:
 
 Extracted Links:
 {links_str}
+
+=== LINKED EXTERNAL GUIDELINES (DRIVE / DOCS / NOTION) ===
+{external_text or 'None'}
+
+CRITICAL GEO-RESTRICTION CHECK:
+- Check carefully for any audience location / viewer country requirements (e.g., "US/UK/EU audience only", "Tier 1 countries only", "minimum 50% US/UK/CA/AU views", "no India/Asia traffic").
+- Set `audience_geo_restriction` to the exact rule found (or "Worldwide" / "Unspecified").
+- Set `is_worldwide_eligible = false` if the campaign requires strictly US/UK/Europe/Tier-1 audience or excludes India. Otherwise set `true`.
+- Put any Google Drive folders containing raw videos/clips into `drive_asset_links`.
+- Put the external guideline/doc/drive links into `external_guideline_links`.
 """
         res = self._generate_with_retry(
             contents=prompt,

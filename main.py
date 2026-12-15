@@ -1,260 +1,407 @@
-"""Auto Clipper - Main Dispatcher.
+"""Unified Auto-Clipper Orchestrator.
 
-Flow:
-    1. CampaignScout  -> Whop Content Rewards scan + rules parse (Gemini)
-    2. SourceResolver -> Direct link / Channel /videos / YouTube auto-search
-    3. Analyst        -> Download + Groq Whisper + Campaign-rule clip plan
-    4. Editor         -> Trim + 9:16 face-track crop + word captions
-    5. Output Pack    -> Clean Shorts + submission_pack.json in output/<slug>/
+Pipeline:
+    Scout (or --resume) -> Join -> Source Resolve -> Analyst -> Editor
+    -> Normalize Pack -> Source Cleanup -> Growth Strategist -> Publisher -> Submitter
 
-Run:
-    python setup_login.py                          # One-time Whop login
-    python main.py --limit 3                       # Full auto mode
-    python main.py --url "https://whop.com/..."    # Single campaign
-    python main.py --url "..." --source "YT_URL"   # Manual source override
+Examples:
+    # 1. Existing cached campaign ko dry-run test karo (no re-download/render):
+    python main.py --resume 43c7d7af-dc09-44cd-a88a-72dfc9d61a30 --auto-all --dry-run
+
+    # 2. Existing cached campaign ko live publish + submit karo:
+    python main.py --resume 43c7d7af-dc09-44cd-a88a-72dfc9d61a30 --auto-publish --auto-submit
+
+    # 3. Naye campaign ke liye full end-to-end autonomous run:
+    python main.py --limit 1 --auto-all
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
-import shutil
-import sys
+import re
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
+from agents.campaign_joiner import join_campaign
+from agents.campaign_submitter import submit_published_clips
+from agents.growth_strategist import optimize_submission_pack
+from agents.publisher import publish_campaign_clips
+
 ROOT = Path(__file__).resolve().parent
+WORK_DIR = ROOT / "work"
+OUTPUT_DIR = ROOT / "output"
 
-MEDIA_CLEANUP_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".wav"}
+HEAVY_MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".wav", ".aac", ".part", ".ytdl"}
 
 
-def _cleanup_work_media(work_dir: Path, protected_files: set[Path] | None = None) -> None:
-    """Clips render hone ke baad work_dir se heavy source/temp media delete karta hai."""
-    keep = {p.resolve() for p in (protected_files or set())}
-    deleted_count = 0
-    freed_bytes = 0
+def _log(msg: str) -> None:
+    print(msg, flush=True)
 
-    for f in work_dir.iterdir():
-        if not f.is_file():
-            continue
-        if f.suffix.lower() not in MEDIA_CLEANUP_EXTS:
-            continue
-        if f.resolve() in keep:
-            continue
+
+def _to_dict(obj: Any) -> dict:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    if hasattr(obj, "__dict__"):
+        return dict(obj.__dict__)
+    return {}
+
+
+def _campaign_id_from_brief(brief: dict) -> str:
+    url = str(brief.get("campaign_url") or brief.get("url") or "")
+    m = re.search(r"/campaigns/([A-Za-z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    if brief.get("campaign_id") or brief.get("id"):
+        return str(brief.get("campaign_id") or brief.get("id"))
+    slug = re.sub(r"[^a-z0-9]+", "_", str(brief.get("campaign_name") or "campaign").lower()).strip("_")
+    return slug[:40] or "campaign"
+
+
+def _call_compat(fn, kwargs_pool: dict[str, Any]):
+    """Function ke actual parameter names dekh kar sirf matching kwargs pass karta hai."""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(**kwargs_pool)
+    accepted = {k: v for k, v in kwargs_pool.items() if k in params}
+    return fn(**accepted)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1-3 Adapters (tumhare existing scout / resolver / analyst / editor ko call karte hain)
+# ---------------------------------------------------------------------------
+
+def _run_scout_stage(limit: int, headless: bool) -> list[dict]:
+    import agents.campaign_scout as scout_mod
+
+    if hasattr(scout_mod, "CampaignScout"):
+        scout = scout_mod.CampaignScout()
+        for method_name in ("scout_campaigns", "run", "fetch_campaigns", "get_campaigns"):
+            if hasattr(scout, method_name):
+                res = _call_compat(
+                    getattr(scout, method_name),
+                    {"limit": limit, "max_campaigns": limit, "headless": headless},
+                )
+                return [_to_dict(b) for b in (res or [])]
+
+    for fn_name in ("scout_campaigns", "run_scout", "run"):
+        if hasattr(scout_mod, fn_name):
+            res = _call_compat(
+                getattr(scout_mod, fn_name),
+                {"limit": limit, "max_campaigns": limit, "headless": headless},
+            )
+            return [_to_dict(b) for b in (res or [])]
+
+    raise RuntimeError("agents/campaign_scout.py mein koi known entrypoint nahi mila.")
+
+
+def _run_source_resolver_stage(brief: dict, work_dir: Path) -> dict:
+    import agents.source_resolver as resolver_mod
+
+    for fn_name in ("resolve_source", "run_source_resolver", "resolve_campaign_source", "run"):
+        if hasattr(resolver_mod, fn_name):
+            res = _call_compat(
+                getattr(resolver_mod, fn_name),
+                {"brief": brief, "campaign_brief": brief, "work_dir": work_dir, "output_dir": work_dir},
+            )
+            return _to_dict(res) if not isinstance(res, (str, Path)) else {"video_path": str(res)}
+
+    raise RuntimeError("agents/source_resolver.py mein koi known entrypoint nahi mila.")
+
+
+def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
+    import agents.analyst as analyst_mod
+
+    video_path = Path(source_info.get("video_path") or source_info.get("file") or "")
+    source_url = source_info.get("source_url") or source_info.get("url") or ""
+
+    for fn_name in ("run_analyst", "analyze_video", "analyze_campaign", "run"):
+        if hasattr(analyst_mod, fn_name):
+            res = _call_compat(
+                getattr(analyst_mod, fn_name),
+                {
+                    "brief": brief,
+                    "campaign_brief": brief,
+                    "video_path": video_path,
+                    "source_path": video_path,
+                    "source_url": source_url,
+                    "work_dir": work_dir,
+                    "output_dir": work_dir,
+                },
+            )
+            return _to_dict(res)
+
+    raise RuntimeError("agents/analyst.py mein koi known entrypoint nahi mila.")
+
+
+def _run_editor_stage(brief: dict, source_info: dict, analyst_out: dict, work_dir: Path, out_dir: Path) -> Any:
+    import agents.editor as editor_mod
+
+    video_path = Path(source_info.get("video_path") or source_info.get("file") or "")
+    plan_path = Path(analyst_out.get("plan_path") or next(iter(sorted(work_dir.glob("*_plan.json"))), ""))
+
+    for fn_name in ("run_editor", "render_clips", "edit_clips", "run"):
+        if hasattr(editor_mod, fn_name):
+            return _call_compat(
+                getattr(editor_mod, fn_name),
+                {
+                    "brief": brief,
+                    "campaign_brief": brief,
+                    "video_path": video_path,
+                    "source_path": video_path,
+                    "plan_path": plan_path,
+                    "plan": analyst_out,
+                    "work_dir": work_dir,
+                    "output_dir": out_dir,
+                    "out_dir": out_dir,
+                },
+            )
+
+    raise RuntimeError("agents/editor.py mein koi known entrypoint nahi mila.")
+
+
+# ---------------------------------------------------------------------------
+# Pack Normalization & Safe Source Cleanup
+# ---------------------------------------------------------------------------
+
+def _extract_nonempty_clips(pack: dict) -> list[dict]:
+    for key in ("clips", "shorts", "rendered_clips", "videos"):
+        val = pack.get(key)
+        if isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict):
+            return val
+    return []
+
+
+def normalize_submission_pack(pack_path: Path, brief: dict, out_dir: Path, work_dir: Path) -> dict:
+    """Guarantees consistent `clips` schema aur kabhi existing clips ko [] se overwrite nahi karta."""
+    existing: dict = {}
+    if pack_path.exists():
         try:
-            freed_bytes += f.stat().st_size
-            f.unlink()
-            deleted_count += 1
-        except OSError as e:
-            print(f"[Cleanup] Could not delete {f.name}: {e}")
+            existing = json.loads(pack_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
 
-    if deleted_count:
-        freed_mb = freed_bytes / (1024 * 1024)
-        print(f"[Cleanup] Deleted {deleted_count} temp/source file(s), freed {freed_mb:.1f} MB.")
+    clips = _extract_nonempty_clips(existing)
+
+    # Agar pack mein clips missing hon lekin disk par rendered .mp4 files hon toh recover karo
+    if not clips:
+        mp4s = sorted(
+            out_dir.glob("*.mp4"),
+            key=lambda p: (int(m.group(1)) if (m := re.search(r"(\d+)$", p.stem)) else 999, p.name),
+        )
+        plan_clips: list[dict] = []
+        plan_files = sorted(work_dir.glob("*_plan.json")) if work_dir.exists() else []
+        if plan_files:
+            try:
+                plan_clips = json.loads(plan_files[0].read_text(encoding="utf-8")).get("clips") or []
+            except Exception:
+                pass
+
+        for idx, mp4 in enumerate(mp4s):
+            p = plan_clips[idx] if idx < len(plan_clips) else {}
+            clips.append(
+                {
+                    "file": str(mp4.resolve()),
+                    "start": p.get("start"),
+                    "end": p.get("end"),
+                    "title": p.get("title") or mp4.stem,
+                    "description": p.get("description") or "",
+                    "hook": p.get("hook") or "",
+                    "reason": p.get("reason") or "",
+                }
+            )
+
+    if not clips:
+        raise RuntimeError(f"Output folder mein koi rendered clips nahi mili: {out_dir}")
+
+    pack = {
+        **existing,
+        "campaign_id": brief.get("campaign_id") or out_dir.name,
+        "campaign_name": brief.get("campaign_name") or existing.get("campaign_name") or out_dir.name,
+        "campaign_url": brief.get("campaign_url") or existing.get("campaign_url") or "",
+        "creator_name": existing.get("creator_name") or brief.get("creator_name") or "",
+        "accepted_platforms": brief.get("accepted_platforms") or existing.get("accepted_platforms") or ["YouTube Shorts", "Instagram Reels"],
+        "required_hashtags": brief.get("required_hashtags") or existing.get("required_hashtags") or [],
+        "forbidden_rules": brief.get("forbidden_rules") or existing.get("forbidden_rules") or [],
+        "clips": clips,
+    }
+    pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
+    return pack
 
 
-def main() -> int:
+def cleanup_source_media(work_dir: Path, out_dir: Path) -> None:
+    """Rendered Shorts verify hone ke baad work/<id>/ se bhari downloaded source media delete karta hai."""
+    rendered_ok = [p for p in out_dir.glob("*.mp4") if p.stat().st_size > 100_000]
+    if not rendered_ok or not work_dir.exists():
+        return
+
+    freed_bytes = 0
+    removed_files = 0
+    for item in work_dir.iterdir():
+        if item.is_file() and item.suffix.lower() in HEAVY_MEDIA_EXTS:
+            try:
+                size = item.stat().st_size
+                item.unlink()
+                freed_bytes += size
+                removed_files += 1
+            except Exception as e:
+                _log(f"[Cleanup] Could not delete {item.name}: {e}")
+
+    if removed_files:
+        mb = freed_bytes / (1024 * 1024)
+        _log(f"[Cleanup] Removed {removed_files} source file(s) from {work_dir.name} (freed {mb:.1f} MB). JSON caches kept.")
+
+
+# ---------------------------------------------------------------------------
+# Single Campaign Lifecycle
+# ---------------------------------------------------------------------------
+
+def process_campaign(brief: dict, args: argparse.Namespace) -> None:
+    cid = _campaign_id_from_brief(brief)
+    campaign_url = str(brief.get("campaign_url") or f"https://contentrewards.com/c/campaigns/{cid}")
+    brief["campaign_id"] = cid
+    brief["campaign_url"] = campaign_url
+
+    work_dir = WORK_DIR / cid
+    out_dir = OUTPUT_DIR / cid
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Brief cache save karo
+    brief_file = work_dir / "campaign_brief.json"
+    if not brief_file.exists():
+        brief_file.write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    pack_path = out_dir / "submission_pack.json"
+    _log(f"\n==================== CAMPAIGN: {brief.get('campaign_name', cid)} ====================")
+
+    # 0. Pre-Join Geo Eligibility Gate
+    geo_rule = str(brief.get("audience_geo_restriction") or "Unspecified")
+    is_ww = brief.get("is_worldwide_eligible", True)
+    if not is_ww and not getattr(args, "allow_geo_restricted", False):
+        _log(
+            f"[Main] SKIPPING '{brief.get('campaign_name', cid)}' -> "
+            f"Geo-restricted ({geo_rule}). Override ke liye --allow-geo-restricted lagao."
+        )
+        return
+
+    # 1. Join Campaign (pehle join karo taaki closed/full campaign pe time waste na ho)
+    if args.auto_join:
+        join_res = join_campaign(campaign_url, headless=args.headless, dry_run=args.dry_run)
+        status = join_res.get("status")
+        _log(f"[Main] Join status -> {status}")
+        if status == "not_logged_in":
+            raise RuntimeError("ContentRewards logged-out hai. Pehle `python setup_login.py` chalao.")
+        if status == "not_found" and not args.dry_run:
+            _log("[Main] Warning: Join button nahi mila, manually verify kar lena.")
+
+    # 2. Source Resolve -> Analyst -> Editor (skip agar --resume aur rendered clips pehle se ready hon)
+    existing_mp4s = list(out_dir.glob("*.mp4"))
+    if args.resume and existing_mp4s:
+        _log(f"[Main] --resume mode: {len(existing_mp4s)} rendered clip(s) mili, skipping download & edit.")
+    else:
+        source_info = _run_source_resolver_stage(brief, work_dir)
+        analyst_out = _run_analyst_stage(brief, source_info, work_dir)
+        _run_editor_stage(brief, source_info, analyst_out, work_dir, out_dir)
+
+    # 3. Standardize submission_pack.json
+    pack = normalize_submission_pack(pack_path, brief, out_dir, work_dir)
+
+    # 4. Source video cleanup (heavy raw media hatao, JSON caches bacha ke rakho)
+    if not args.keep_source and not args.dry_run:
+        cleanup_source_media(work_dir, out_dir)
+
+    # 5. Growth Strategist (Multi-tier Gemini -> Groq viral copy, @mentions, hashtags)
+    if args.force_optimize or not pack.get("growth_optimized"):
+        optimize_submission_pack(pack_path)
+    else:
+        _log("[Main] submission_pack.json already growth_optimized (use --force-optimize to regenerate).")
+
+    # 6. Publish to YouTube / Instagram
+    requested_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    published_path = out_dir / "published_clips.json"
+
+    if args.auto_publish:
+        published = publish_campaign_clips(
+            pack_path,
+            requested_platforms=requested_platforms,
+            headless=args.headless,
+            dry_run=args.dry_run,
+        )
+        _log(f"[Main] Publisher finished for {len(published)} clip(s).")
+
+    # 7. Submit live URLs to Content Rewards
+    if args.auto_submit:
+        if not published_path.exists():
+            _log("[Main] published_clips.json nahi mila — skipping submitter.")
+        else:
+            sub_res = submit_published_clips(
+                campaign_url,
+                published_path,
+                headless=args.headless,
+                dry_run=args.dry_run,
+            )
+            _log(f"[Main] Submitter results -> {sub_res}")
+
+
+def _load_resume_brief(campaign_id: str) -> dict:
+    brief_file = WORK_DIR / campaign_id / "campaign_brief.json"
+    pack_file = OUTPUT_DIR / campaign_id / "submission_pack.json"
+
+    brief: dict = {"campaign_id": campaign_id}
+    if brief_file.exists():
+        brief.update(json.loads(brief_file.read_text(encoding="utf-8")))
+    elif pack_file.exists():
+        brief.update(json.loads(pack_file.read_text(encoding="utf-8")))
+
+    brief.setdefault("campaign_url", f"https://contentrewards.com/c/campaigns/{campaign_id}")
+    brief.setdefault("campaign_name", campaign_id)
+    return brief
+
+
+def main() -> None:
     load_dotenv(ROOT / ".env")
-
-    # Env load hone ke baad agent imports
-    from agents.analyst import run_analyst
-    from agents.campaign_scout import (
-        CampaignScout,
-        distribute,
-        mark_campaign_processed,
-    )
-    from agents.editor import run_editor
-    from agents.growth_strategist import optimize_plan_file
-    from agents.source_resolver import mark_video_processed, resolve_source_video
-    from agents.campaign_joiner import join_campaign
-    from agents.publisher import publish_campaign_clips
-    from agents.campaign_submitter import submit_published_clips
-
-    parser = argparse.ArgumentParser(description="Find Whop clipping campaigns and generate Shorts.")
-    parser.add_argument("--url", default=None, help="Specific Whop campaign URL (optional)")
-    parser.add_argument("--source", default=None, help="Manual YouTube/Drive URL override (optional)")
-    parser.add_argument("--limit", type=int, default=3, help="Max campaigns to scan in auto mode")
-    parser.add_argument("--headless", action="store_true", help="Hide browser (may trigger Cloudflare)")
-    parser.add_argument("--force", action="store_true", help="Run even if campaign is marked unsuitable")
-    parser.add_argument("--include-seen", action="store_true", help="Do not skip already processed campaigns")
+    parser = argparse.ArgumentParser(description="Unified Whop Content Rewards Auto-Clipper Pipeline.")
+    parser.add_argument("--limit", type=int, default=1, help="Kitne campaigns process karne hain")
+    parser.add_argument("--resume", default="", help="Cached campaign ID (e.g. 43c7d7af-dc09-44cd-a88a-72dfc9d61a30)")
+    parser.add_argument("--platforms", default="youtube,instagram", help="Comma-separated platforms")
+    parser.add_argument("--auto-join", action="store_true", help="Automatically join campaign")
+    parser.add_argument("--auto-publish", action="store_true", help="Upload clips to YouTube/Instagram")
+    parser.add_argument("--auto-submit", action="store_true", help="Submit published links on Content Rewards")
+    parser.add_argument("--auto-all", action="store_true", help="Shortcut for --auto-join --auto-publish --auto-submit")
+    parser.add_argument("--force-optimize", action="store_true", help="Re-run GrowthStrategist even if already optimized")
+    parser.add_argument("--keep-source", action="store_true", help="Do not delete downloaded raw source video")
+    parser.add_argument("--headless", action="store_true", help="Run browser agents headless")
+    parser.add_argument("--dry-run", action="store_true", help="Test everything without clicking final Join/Publish/Submit")
     parser.add_argument(
-        "--platforms",
-        default="youtube,instagram",
-        help="Target platforms (comma-separated: youtube, instagram, tiktok)",
-    )
-    parser.add_argument("--work", default="work", help="Folder for raw downloads & temp files")
-    parser.add_argument("--out", default="output", help="Folder for final ready-to-upload Shorts")
-    parser.add_argument(
-        "--keep-source",
+        "--allow-geo-restricted",
         action="store_true",
-        help="Do not delete downloaded source video/audio after clips are rendered",
+        help="US/UK/EU-only audience wale campaigns ko bhi skip mat karo",
     )
-    parser.add_argument("--auto-join", action="store_true", help="Auto join campaign before processing")
-    parser.add_argument("--auto-publish", action="store_true", help="Auto publish clips to platforms")
-    parser.add_argument("--auto-submit", action="store_true", help="Auto submit published URLs to Whop")
-    parser.add_argument("--dry-run", action="store_true", help="Dry run for join/publish/submit")
     args = parser.parse_args()
 
-    work_root = ROOT / args.work
-    out_root = ROOT / args.out
-    work_root.mkdir(parents=True, exist_ok=True)
-    out_root.mkdir(parents=True, exist_ok=True)
+    if args.auto_all:
+        args.auto_join = True
+        args.auto_publish = True
+        args.auto_submit = True
 
-    # 1. Agent 1: Campaign Scout
-    print("1. Scanning Whop Content Rewards campaigns...")
-    try:
-        allowed_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
-        scout = CampaignScout()
-        briefs = scout.find_campaigns(
-            limit=args.limit,
-            target_url=args.url,
-            headless=args.headless,
-            skip_processed=(args.url is None and not args.include_seen),
-            allowed_platforms=allowed_platforms,
-        )
-    except FileNotFoundError as error:
-        print(f"Error: {error}")
-        return 1
-    except Exception as error:
-        print(f"Scout failed: {error}")
-        return 1
+    if args.resume:
+        briefs = [_load_resume_brief(args.resume.strip())]
+    else:
+        briefs = _run_scout_stage(limit=args.limit, headless=args.headless)
+        if not briefs:
+            _log("[Main] Scout ko koi eligible campaign nahi mila.")
+            return
 
-    if not briefs:
-        print("No campaigns found. Check Whop login or try --include-seen.")
-        return 1
-
-    tasks = distribute(briefs, work_root=work_root, only_suitable=not args.force)
-    if not tasks:
-        print("Koi suitable campaign nahi mila. Rejected reasons:")
-        for b in briefs:
-            print(f"  - {b.campaign_name}: {b.rejection_reason}")
-        return 1
-
-    if args.source and len(tasks) > 1:
-        print("Warning: --source sirf 1st campaign par apply hoga (baaki auto-resolve honge).")
-
-    print(f"2. Got {len(tasks)} suitable campaign(s). Starting pipeline...")
-    completed = 0
-
-    for idx, task in enumerate(tasks, start=1):
-        brief = task.brief
-        brief_dict = brief.model_dump()
-
-        print(f"\n================ [{idx}/{len(tasks)}] {brief.campaign_name} ================")
-        print(f"URL       : {brief.campaign_url}")
-        print(f"Payout    : {brief.payout_summary}")
-        print(f"Platforms : {', '.join(brief.accepted_platforms) or 'Unspecified'}")
-        print(f"Duration  : {brief.min_duration_sec}s - {brief.max_duration_sec}s")
-        print(f"Watermark : {brief.required_overlay_or_watermark}")
-
-        try:
-            # 1) Auto join (before source resolve)
-            if args.auto_join:
-                join_res = join_campaign(brief.campaign_url, headless=args.headless, dry_run=args.dry_run)
-                if join_res.get("status") == "not_found":
-                    print("[Main] Join button nahi mila, manual check required.")
-
-            # 2. Source Video Resolve (Auto ya manual override)
-            if args.source and idx == 1:
-                source_video = {
-                    "video_id": "",
-                    "url": args.source.strip(),
-                    "title": "Manual Source Override",
-                }
-            else:
-                source_video = resolve_source_video(brief_dict)
-
-            print(f"[Dispatcher] Source Video: {source_video['title']} ({source_video['url']})")
-
-            # 3. Agent 2: Analyst (work/<slug>/ ke andar download + transcribe + plan)
-            analyst_output = run_analyst(
-                source_url=source_video["url"],
-                campaign_brief=brief_dict,
-                workspace=str(task.work_dir),
-                target_platforms=allowed_platforms,
-            )
-
-            optimize_plan_file(
-                Path(analyst_output["plan_path"]),
-                campaign_brief=brief_dict,
-                target_platforms=allowed_platforms,
-            )
-
-            # 4. Agent 3: Editor (9:16 face-track crop + captions)
-            shorts = run_editor(analyst_output, workspace=str(task.work_dir))
-            if not shorts:
-                print("[Dispatcher] Koi valid clip generate nahi hui, skipping output.")
-                continue
-
-            # 5. Final clips aur submission pack ko clean output/<slug>/ folder mein move karo
-            campaign_out_dir = out_root / brief.slug
-            campaign_out_dir.mkdir(parents=True, exist_ok=True)
-
-            final_items = []
-            for item in shorts:
-                src_file = Path(item["file"])
-                dst_file = campaign_out_dir / src_file.name
-                shutil.move(str(src_file), str(dst_file))
-                final_items.append({**item, "file": str(dst_file)})
-
-            pack_path = campaign_out_dir / "submission_pack.json"
-            submission_pack = {
-                "campaign_name": brief.campaign_name,
-                "campaign_url": brief.campaign_url,
-                "payout_summary": brief.payout_summary,
-                "accepted_platforms": brief.accepted_platforms,
-                "allows_youtube_shorts": brief.allows_youtube_shorts,
-                "allows_instagram_reels": brief.allows_instagram_reels,
-                "source_video_url": source_video["url"],
-                "required_hashtags": brief.required_hashtags,
-                "watermark_note": brief.required_overlay_or_watermark,
-                "submission_instructions": brief.submission_instructions,
-                "generated_shorts": final_items,
-            }
-            pack_path.write_text(
-                json.dumps(submission_pack, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-
-            # Success ke baad hi processed mark karo
-            if source_video.get("video_id"):
-                mark_video_processed(source_video["video_id"])
-            mark_campaign_processed(brief.campaign_url)
-
-            # 3) Publish + Submit
-            if args.auto_publish:
-                published = publish_campaign_clips(
-                    pack_path,
-                    requested_platforms=allowed_platforms,
-                    headless=args.headless,
-                    dry_run=args.dry_run,
-                )
-                if args.auto_submit and published:
-                    submit_published_clips(
-                        brief.campaign_url,
-                        pack_path.parent / "published_clips.json",
-                        headless=args.headless,
-                        dry_run=args.dry_run,
-                    )
-
-            # Sirf tab delete karo jab final clips successfully output mein ban chuke hon
-            if not args.keep_source and final_items:
-                protected = {Path(c["file"]).resolve() for c in final_items if c.get("file")}
-                _cleanup_work_media(task.work_dir, protected_files=protected)
-
-            print(f"[Done] {len(final_items)} Short(s) ready in: {campaign_out_dir}")
-            completed += 1
-
-        except Exception as error:
-            print(f"[Error] Campaign '{brief.campaign_name}' failed: {error}")
-            print("        Moving to next campaign...")
-            continue
-
-    print(f"\nFinished: {completed}/{len(tasks)} campaign(s) completed.")
-    return 0 if completed > 0 else 1
+    for brief in briefs[: args.limit]:
+        process_campaign(brief, args)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
-    
+    main()
