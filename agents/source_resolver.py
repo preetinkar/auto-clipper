@@ -1,273 +1,259 @@
-import os
-import re
+"""Agent 1.5 - Source Resolver (source_links + drive_asset_links + LLM Router fallback)."""
+
+from __future__ import annotations
+
 import json
-import time
-from urllib.parse import urlparse
-import yt_dlp
-from pydantic import BaseModel
-from google import genai
-from google.genai import types
+import re
 from pathlib import Path
 
+import yt_dlp
+from dotenv import load_dotenv
+from pydantic import BaseModel
+
+from agents.llm_router import generate_structured
+
 ROOT = Path(__file__).resolve().parent.parent
-PROCESSED_FILE = ROOT / "processed_videos.txt"
-
-# 5 min se chhote (Shorts/trailers) aur 1 hr 55 min se bade (Groq 25MB limit risk) skip karo
-MIN_VIDEO_SEC = 90
-MAX_VIDEO_SEC = 6900
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov")
 
 
-def get_processed_ids() -> set[str]:
-    if not PROCESSED_FILE.exists():
-        return set()
-    with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
-        return set(line.strip() for line in f if line.strip())
+class SourceChoice(BaseModel):
+    chosen_index: int
+    reason: str
 
 
-def mark_video_processed(video_id: str) -> None:
-    if not video_id:
-        return
-    with open(PROCESSED_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{video_id}\n")
+def _log(msg: str) -> None:
+    print(msg, flush=True)
 
 
-def _extract_yt_video_id(url: str) -> str | None:
-    if "/shorts/" in url:
-        return None
-    m = re.search(r"(?:v=|youtu\.be/|/live/)([a-zA-Z0-9_-]{11})", url)
-    return m.group(1) if m else None
-
-
-def _normalize_channel_videos_url(url: str) -> str | None:
-    """Kisi bhi YouTube channel URL ko seedha uske /videos tab pe normalize karta hai."""
-    parsed = urlparse(url.strip())
-    if parsed.netloc not in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
-        return None
-    parts = [p for p in parsed.path.strip("/").split("/") if p]
-    if not parts:
-        return None
-
-    # Formats: /@handle, /channel/UC..., /c/name, /user/name
-    if parts[0].startswith("@"):
-        return f"https://www.youtube.com/{parts[0]}/videos"
-    if parts[0] in {"channel", "c", "user"} and len(parts) >= 2:
-        return f"https://www.youtube.com/{parts[0]}/{parts[1]}/videos"
+def _find_cached_video(work_dir: Path) -> Path | None:
+    for ext in VIDEO_EXTS:
+        matches = sorted(work_dir.glob(f"source*{ext}"))
+        if matches and matches[0].stat().st_size > 1_000_000:
+            return matches[0]
     return None
 
 
-def _fetch_channel_videos(channel_videos_url: str, max_items: int = 15) -> list[dict]:
-    """yt-dlp se bina download kiye channel ke latest videos ki list nikalta hai."""
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": "in_playlist",
-        "playlistend": max_items,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(channel_videos_url, download=False)
-
-    entries = info.get("entries") or [] if isinstance(info, dict) else []
-    results = []
-    for e in entries:
-        if not e or not e.get("id"):
-            continue
-        vid = e["id"]
-        results.append({
-            "video_id": vid,
-            "url": f"https://www.youtube.com/watch?v={vid}",
-            "title": e.get("title") or "Untitled",
-            "duration": int(e.get("duration") or 0),
-            "channel": e.get("channel") or e.get("uploader") or "",
-            "channel_url": e.get("channel_url") or "",
-            "live_status": e.get("live_status") or "",
-        })
-    return results
+def _is_direct_yt_video(url: str) -> bool:
+    return bool(re.search(r"(youtube\.com/watch\?v=|youtu\.be/[A-Za-z0-9_-]{8,})", url, re.I))
 
 
-def _search_youtube(query: str, max_results: int = 10) -> list[dict]:
-    """YouTube pe search karke top candidate videos + unke channel URLs nikalta hai."""
+def _is_yt_channel_or_playlist(url: str) -> bool:
+    return bool(re.search(r"youtube\.com/(@|channel/|c/|user/|playlist\?list=)", url, re.I))
+
+
+def _extract_yt_candidates(url_or_query: str, max_items: int = 6) -> list[dict]:
+    """Channel, playlist, ya ytsearch se candidate long-form videos list karta hai."""
+    target = url_or_query.strip()
+    if re.search(r"youtube\.com/(@[^/]+|channel/[^/]+|c/[^/]+)/?$", target, re.I):
+        target = target.rstrip("/") + "/videos"
+
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
+        "playlistend": max_items,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
-
-    entries = info.get("entries") or [] if isinstance(info, dict) else []
-    results = []
-    for e in entries:
-        if not e or not e.get("id"):
-            continue
-        vid = e["id"]
-        results.append({
-            "video_id": vid,
-            "url": f"https://www.youtube.com/watch?v={vid}",
-            "title": e.get("title") or "Untitled",
-            "duration": int(e.get("duration") or 0),
-            "channel": e.get("channel") or e.get("uploader") or "",
-            "channel_url": e.get("channel_url") or e.get("uploader_url") or "",
-            "live_status": e.get("live_status") or "",
-        })
-    return results
-
-
-def _filter_candidates(videos: list[dict], processed: set[str]) -> list[dict]:
-    """Processed videos, active livestreams, Shorts, aur oversized streams ko filter karta hai."""
-    good = []
-    fallback = []
-    for v in videos:
-        if v["video_id"] in processed:
-            continue
-        if v["live_status"] in {"is_live", "is_upcoming"}:
-            continue
-        dur = v["duration"]
-        if MIN_VIDEO_SEC <= dur <= MAX_VIDEO_SEC:
-            good.append(v)
-        elif dur == 0 or dur >= 65:
-            # Agar duration metadata missing ho ya thoda bada/chhota ho toh fallback mein rakho
-            fallback.append(v)
-    return good or fallback
-
-
-def _generate_with_retry(
-    client: genai.Client,
-    model_name: str,
-    contents: str,
-    config: types.GenerateContentConfig,
-):
-    last_err: Exception | None = None
-    for attempt in range(1, 5):
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
-        except Exception as e:
-            last_err = e
-            msg = str(e)
-            if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
-                wait_sec = 2 ** attempt  # 2s, 4s, 8s, 16s
-                print(f"[SourceResolver] Gemini busy ({attempt}/4), retrying in {wait_sec}s...")
-                time.sleep(wait_sec)
+    candidates: list[dict] = []
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target, download=False) or {}
+        entries = info.get("entries") or []
+        for e in entries:
+            if not e:
                 continue
-            raise
-    raise last_err or RuntimeError("Gemini API call failed after retries.")
+            vid_url = e.get("url") or e.get("webpage_url") or ""
+            if vid_url and not vid_url.startswith("http"):
+                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
+            dur = int(e.get("duration") or 0)
+            # Shorts (< 2 min) aur 4hr+ live streams avoid karo
+            if dur and (dur < 120 or dur > 14400):
+                continue
+            if vid_url:
+                candidates.append(
+                    {
+                        "title": e.get("title") or "Untitled",
+                        "url": vid_url,
+                        "duration_sec": dur,
+                        "channel": e.get("channel") or e.get("uploader") or "",
+                    }
+                )
+    except Exception as e:
+        _log(f"[SourceResolver] Candidate lookup skipped for '{target}': {str(e)[:100]}")
+    return candidates
 
 
-def _pick_best_video_with_gemini(candidates: list[dict], brief: dict) -> dict:
-    """Gemini se verify karwata hai ki video official creator ka hai aur campaign rules se match karta hai."""
+def _pick_best_candidate_via_llm(brief: dict, candidates: list[dict]) -> dict:
     if len(candidates) == 1:
         return candidates[0]
 
-    class VideoChoice(BaseModel):
-        chosen_index: int
-        reason: str
-
-    lines = [
-        f"[{i}] Title: {v['title']} | Channel: {v['channel']} | Duration: {v['duration']}s | URL: {v['url']}"
-        for i, v in enumerate(candidates)
-    ]
-
+    indexed = [{"index": i, **c} for i, c in enumerate(candidates)]
     prompt = f"""
-Pick the SINGLE best YouTube video to clip for this Content Rewards campaign.
+Pick the SINGLE best long-form source video to clip into high-retention Shorts/Reels for this campaign.
 
-Campaign Name: {brief.get('campaign_name')}
-Target Creator/Brand: {brief.get('creator_name', '')}
-Content Rules: {brief.get('content_rules', [])}
+Campaign Name: {brief.get('campaign_name', '')}
+Creator Name: {brief.get('creator_name', '')}
+Content Rules: {brief.get('content_rules') or 'None'}
+Forbidden Rules: {brief.get('forbidden_rules') or 'None'}
 
-Selection Priority:
-1. MUST belong to the official creator/brand channel (reject random fan reupload or third-party clip channels).
-2. Match the campaign's actual niche and rules (gaming, streams, vlogs, films/trailers, comedy, commentary, tutorials, brand showcases, or podcasts) — pick the video with the highest viral clip potential.
-3. Return the 0-based `chosen_index` from the list below.
+Candidates:
+{json.dumps(indexed, indent=2, ensure_ascii=False)}
 
-Candidate Videos:
-{chr(10).join(lines)}
+Prefer official creator podcasts/interviews/monologues between 8 and 90 minutes with strong spoken content.
+Return `chosen_index` (0 to {len(candidates) - 1}) and a short `reason`.
 """
-
-    client = genai.Client()
-    res = _generate_with_retry(
-        client,
-        "gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=VideoChoice,
-            temperature=0.0,
-        ),
+    choice, engine = generate_structured(
+        prompt,
+        SourceChoice,
+        temperature=0.1,
+        use_lite_before_groq=True,
+        system_prompt="You select the best source video for short-form clipping. Return valid JSON only.",
     )
-    if not res.text: return candidates[0]
-    data = json.loads(res.text)
-    idx = int(data.get("chosen_index", 0))
-    if 0 <= idx < len(candidates):
-        print(f"[SourceResolver] Gemini picked [{idx}]: {data.get('reason')}")
-        return candidates[idx]
-    return candidates[0]
+    idx = choice.chosen_index if 0 <= choice.chosen_index < len(candidates) else 0
+    picked = candidates[idx]
+    _log(f"[SourceResolver] Picked via {engine}: '{picked['title']}' ({choice.reason})")
+    return picked
 
 
-def resolve_source_video(brief: dict) -> dict:
-    """
-    CampaignBrief se guaranteed ek downloadable video (URL + video_id) nikal kar deta hai.
-    Level 1: Direct Video / Drive URL
-    Level 2: Channel URL ya @handle -> /videos tab se latest fresh video
-    Level 3: Sirf Creator Name -> YouTube search -> official channel verify -> fresh video
-    """
-    processed = get_processed_ids()
-    source_urls = brief.get("source_urls") or []
+def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
+    out_tmpl = str(work_dir / "source.%(ext)s")
+    ydl_opts = {
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": False,
+        "no_warnings": True,
+    }
+    _log(f"[SourceResolver] Downloading source -> {url}")
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        fname = Path(ydl.prepare_filename(info))
+        mp4_path = fname.with_suffix(".mp4")
+        if mp4_path.exists():
+            return mp4_path
+        if fname.exists():
+            return fname
 
-    # --- LEVEL 1: Direct YouTube Video ya Google Drive link ---
-    for u in source_urls:
-        if "drive.google.com" in u:
-            print(f"[SourceResolver] Level 1 (Google Drive): {u}")
-            return {"video_id": "", "url": u, "title": brief["campaign_name"]}
+    cached = _find_cached_video(work_dir)
+    if cached:
+        return cached
+    raise RuntimeError(f"Download ke baad source video file nahi mili: {work_dir}")
 
-        vid = _extract_yt_video_id(u)
-        if vid and vid not in processed:
-            print(f"[SourceResolver] Level 1 (Direct YouTube Video): {u}")
-            return {"video_id": vid, "url": u, "title": brief["campaign_name"]}
 
-    # --- LEVEL 2: Channel URL ya @handle ---
-    channel_videos_url = None
-    for u in source_urls:
-        normalized = _normalize_channel_videos_url(u)
-        if normalized:
-            channel_videos_url = normalized
-            break
+def _try_download_drive_assets(drive_links: list[str], work_dir: Path) -> tuple[Path, str] | None:
+    """Google Drive file ya folder se pehla usable video download karta hai."""
+    for link in drive_links:
+        # 1. Direct Drive file link -> yt-dlp natively handle karta hai
+        if "/file/d/" in link or "open?id=" in link:
+            try:
+                path = _download_with_ytdlp(link, work_dir)
+                return path, link
+            except Exception as e:
+                _log(f"[SourceResolver] Direct Drive file download failed ({str(e)[:90]}), trying next...")
+                continue
 
-    if not channel_videos_url:
-        handle = (brief.get("youtube_handle") or "").strip().lstrip("@")
-        if handle:
-            channel_videos_url = f"https://www.youtube.com/@{handle}/videos"
+        # 2. Drive folder link -> optional gdown support (pip install gdown)
+        if "/folders/" in link:
+            try:
+                import gdown  # type: ignore
 
-    if channel_videos_url:
-        print(f"[SourceResolver] Level 2 (Channel /videos tab): {channel_videos_url}")
+                drive_dir = work_dir / "drive_assets"
+                drive_dir.mkdir(parents=True, exist_ok=True)
+                _log(f"[SourceResolver] Fetching Drive folder assets via gdown -> {link}")
+                gdown.download_folder(url=link, output=str(drive_dir), quiet=False, remaining_ok=True)
+                videos = [p for p in drive_dir.rglob("*") if p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 1_000_000]
+                if videos:
+                    videos.sort(key=lambda p: p.stat().st_size, reverse=True)
+                    return videos[0], link
+            except ImportError:
+                _log("[SourceResolver] Drive folder download ke liye `pip install gdown` chahiye — falling back to YouTube source.")
+            except Exception as e:
+                _log(f"[SourceResolver] Drive folder download skipped ({str(e)[:90]}).")
+    return None
+
+
+def resolve_source(brief: dict, work_dir: Path) -> dict:
+    """Main entrypoint called by main.py. Returns dict with video_path and source_url."""
+    load_dotenv(ROOT / ".env")
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    meta_file = work_dir / "analysis_meta.json"
+    existing_meta: dict = {}
+    if meta_file.exists():
         try:
-            videos = _fetch_channel_videos(channel_videos_url, max_items=15)
-            candidates = _filter_candidates(videos, processed)
-            if candidates:
-                chosen = _pick_best_video_with_gemini(candidates[:8], brief)
-                return chosen
-        except Exception as e:
-            print(f"[SourceResolver] Channel fetch failed ({e}), falling back to YouTube search...")
+            existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
 
-    # --- LEVEL 3: No URL/Handle -> YouTube Search by Creator/Campaign Name ---
-    creator = (brief.get("creator_name") or brief.get("campaign_name") or "").strip()
-    if not creator:
-        raise RuntimeError("Campaign brief mein na URL hai aur na hi creator_name.")
+    cached = _find_cached_video(work_dir)
+    if cached:
+        _log(f"[SourceResolver] Cached source found -> {cached.name}")
+        return {
+            "video_path": str(cached.resolve()),
+            "source_url": existing_meta.get("source_url", ""),
+            "origin": "cache",
+        }
 
-    print(f"[SourceResolver] Level 3 (YouTube Auto-Search): '{creator}'")
-    search_results = _search_youtube(f"{creator} official", max_results=10)
-    if not search_results:
-        search_results = _search_youtube(creator, max_results=10)
+    source_links = [u for u in (brief.get("source_links") or []) if u]
+    drive_links = [u for u in (brief.get("drive_asset_links") or []) if u]
 
-    candidates = _filter_candidates(search_results, processed)
-    if not candidates:
-        raise RuntimeError(f"'{creator}' ke liye koi fresh long-form YouTube video nahi mila.")
+    chosen_url = ""
+    chosen_title = ""
+    origin = ""
 
-    # Gemini official channel wala best video pick karega
-    chosen = _pick_best_video_with_gemini(candidates, brief)
+    # Priority 1: Direct YouTube video / channel / playlist from CampaignBrief
+    direct_yt = [u for u in source_links if _is_direct_yt_video(u)]
+    if direct_yt:
+        chosen_url = direct_yt[0]
+        origin = "brief_source_link"
+    else:
+        channel_candidates: list[dict] = []
+        for link in source_links:
+            if _is_yt_channel_or_playlist(link):
+                channel_candidates.extend(_extract_yt_candidates(link, max_items=6))
+        if channel_candidates:
+            picked = _pick_best_candidate_via_llm(brief, channel_candidates[:8])
+            chosen_url = picked["url"]
+            chosen_title = picked["title"]
+            origin = "brief_channel_or_playlist"
 
-    # Bonus: Agar official channel URL mila toh seedha uske latest /videos tab se bhi check kar sakte ho
-    print(f"[SourceResolver] Resolved Video -> {chosen['title']} ({chosen['url']})")
-    return chosen
+    # Priority 2: Google Drive asset links (agar YT source_links se kuch na mila ho)
+    if not chosen_url and drive_links:
+        drive_hit = _try_download_drive_assets(drive_links, work_dir)
+        if drive_hit:
+            video_path, drive_url = drive_hit
+            existing_meta.update({"source_url": drive_url, "video_path": str(video_path.resolve()), "origin": "google_drive"})
+            meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            return {"video_path": str(video_path.resolve()), "source_url": drive_url, "origin": "google_drive"}
+
+    # Priority 3: YouTube search fallback + LLM picker
+    if not chosen_url:
+        creator = (brief.get("creator_name") or brief.get("campaign_name") or "").strip()
+        query = f"ytsearch6:{creator} interview OR podcast"
+        _log(f"[SourceResolver] Searching YouTube -> {query}")
+        search_candidates = _extract_yt_candidates(query, max_items=6)
+        if not search_candidates:
+            raise RuntimeError(f"Source video nahi mili for '{creator}'.")
+        picked = _pick_best_candidate_via_llm(brief, search_candidates)
+        chosen_url = picked["url"]
+        chosen_title = picked["title"]
+        origin = "youtube_search"
+
+    video_path = _download_with_ytdlp(chosen_url, work_dir)
+    existing_meta.update(
+        {
+            "source_url": chosen_url,
+            "source_title": chosen_title,
+            "video_path": str(video_path.resolve()),
+            "origin": origin,
+        }
+    )
+    meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "video_path": str(video_path.resolve()),
+        "source_url": chosen_url,
+        "title": chosen_title,
+        "origin": origin,
+    }

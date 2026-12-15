@@ -27,6 +27,8 @@ from google.genai import types
 from groq import Groq
 from pydantic import BaseModel
 
+from agents.llm_router import generate_structured
+
 ROOT = Path(__file__).resolve().parent.parent
 GROQ_MAX_MB = 24.0
 CHUNK_DURATION_SEC = 5400  # 90 min chunks (~16 MB at 24kbps mono)
@@ -49,6 +51,24 @@ class ClipPlan(BaseModel):
 
 def _get_field(item, key):
     return item[key] if isinstance(item, dict) else getattr(item, key)
+
+
+def _format_transcript_for_llm(segments: list[dict], max_chars: int = 65_000) -> str:
+    """Compact [start-end] lines banata hai — 1.5 hr tak ka transcript Gemini & Groq dono mein safely fit hota hai."""
+    lines: list[str] = []
+    total = 0
+    for seg in segments:
+        start = float(seg.get("start", 0))
+        end = float(seg.get("end", 0))
+        txt = (seg.get("text") or "").strip()
+        if not txt:
+            continue
+        line = f"[{start:.1f}-{end:.1f}] {txt}"
+        if total + len(line) > max_chars:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
 
 
 def _generate_with_retry(
@@ -463,52 +483,38 @@ def run_analyst(
     gemini_client = genai.Client()
     analysis_mode = "transcript"
 
+    engine_used = f"Gemini ({model_name})"
     if _has_usable_speech(words_data, segments_data, duration):
-        transcript_text = "\n".join(
-            f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['text']}" for s in segments_data
-        )
-        print(f"[Analyst] Planning {num_clips} clip(s) ({min_d}s-{max_d}s) via transcript ({model_name})...")
+        transcript_text = _format_transcript_for_llm(segments_data)
+        brief = campaign_brief
+
         prompt = f"""
-You are a short-form clipping director ({platforms_text}) working on a paid Content Rewards campaign.
-Follow EVERY campaign rule strictly so the submission is never rejected.
+You are a viral short-form video analyst. Pick the top 3 high-retention vertical clips (30-58 seconds each) from this timestamped transcript.
 
-Campaign: {raw_name}
-Total Source Video Duration: {duration:.1f} seconds
-Clips to Pick: TOP {num_clips} standalone viral moments
-Allowed Clip Duration: STRICTLY between {min_d} and {max_d} seconds each.
+Campaign: {brief.get('campaign_name', '')}
+Content Rules: {brief.get('content_rules') or 'None'}
+Forbidden Rules: {brief.get('forbidden_rules') or 'None'}
 
-Required Content Rules:
-{rules_text or "- High-retention standalone moment with an immediate hook."}
-
-Forbidden Content (NEVER clip these):
-{forbidden_text or "- None specified."}
-
-Required Hashtags (include in description):
-{hashtags_text or "None"}
-
-Instructions:
-- Start right on a strong hook, hype/funny moment, bold claim, visual reveal, or question (skip slow intros or filler).
-- End cleanly on a complete thought, punchline, or payoff.
-- Timestamps must be in seconds between 0 and {duration:.1f}.
-- Title must be punchy and under 60 characters.
-- Write a ready-to-paste caption/description for {platforms_text} containing all required hashtags.
+Rules:
+- Start every clip on a strong spoken hook (zero dead intro).
+- End on a complete thought/punchline (no mid-sentence cuts).
+- Timestamps (`start`, `end`) MUST match the transcript timestamps accurately.
+- Return 3 non-overlapping clips with `start`, `end`, `title`, `hook`, `reason`, `description`.
 
 Transcript:
 {transcript_text}
 """
-        response = _generate_with_retry(
-            gemini_client,
-            model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ClipPlan,
-                temperature=0.25,
-            ),
+
+        plan_obj, engine_used = generate_structured(
+            prompt,
+            ClipPlan,
+            temperature=0.3,
+            use_lite_before_groq=True,
+            timeout_ms=90_000,
+            system_prompt="You are a viral short-form video editor. Return strictly valid ClipPlan JSON.",
         )
-        if not response.text:
-            raise RuntimeError("Gemini ne empty clip plan return kiya.")
-        raw_plan_json = response.text
+        print(f"[Analyst] Selected {len(plan_obj.clips)} clip(s) via {engine_used}", flush=True)
+        raw_plan_json = plan_obj.model_dump_json()
     else:
         print("[Analyst] Usable speech nahi mili — switching to Gemini Visual Fallback...")
         # Music hallucination words clear karo taaki silent/music clips pe galat captions burn na hon
@@ -571,26 +577,13 @@ Instructions:
     plan_path = ws / f"{slug}_plan.json"
     plan_path.write_text(json.dumps(parsed_plan, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Debug report save karo
-    meta_path = ws / "analysis_meta.json"
-    meta_path.write_text(
-        json.dumps(
-            {
-                "campaign_name": raw_name,
-                "source_url": source_url,
-                "video_path": str(video_path),
-                "duration": duration,
-                "resolution": [width, height],
-                "has_audio": has_audio,
-                "analysis_mode": analysis_mode,
-                "platforms": platforms_text,
-                "clips_planned": len(valid_clips),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    meta_file = ws / "analysis_meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+    if source_url:
+        meta["source_url"] = source_url
+    meta["analyst_engine"] = engine_used
+    meta["spoken_language"] = detected_language if "detected_language" in locals() else meta.get("spoken_language", "en")
+    meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"[Analyst] Done ({analysis_mode})! {len(valid_clips)} clip(s) planned -> {plan_path}")
     return {
