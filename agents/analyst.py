@@ -411,11 +411,15 @@ def _resolve_platforms_text(campaign_brief: dict, target_platforms: list[str] | 
 
 
 def run_analyst(
-    source_url: str,
-    campaign_brief: dict,
+    source_url: str = "",
+    campaign_brief: dict = None,
     workspace: str | Path = "work",
     model_name: str = "gemini-3.8-flash",
     target_platforms: list[str] | None = None,
+    source: str | None = None,
+    video_source: str | None = None,
+    video_path: str | None = None,
+    url: str | None = None,
 ) -> dict:
     """Source prepare -> ffprobe -> Whisper (ya Visual Fallback) -> Gemini viral clip plan."""
     if not shutil.which("ffmpeg"):
@@ -424,11 +428,17 @@ def run_analyst(
     ws = Path(workspace)
     ws.mkdir(parents=True, exist_ok=True)
 
-    raw_name = campaign_brief.get("campaign_name") or "campaign"
+    raw_name = (campaign_brief or {}).get("campaign_name") or "campaign"
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", raw_name).strip("_").lower()[:24] or "campaign"
 
+    resolved_source = source or video_source or video_path or url or source_url or ""
+    local_candidate = Path(str(resolved_source or ""))
+    if local_candidate.is_file() and local_candidate.exists():
+        resolved_source = str(local_candidate.resolve())
+        print(f"[Analyst] Using local source file (skipping yt-dlp): {local_candidate.name}", flush=True)
+
     # 1. Source video ready karo + ffprobe validation
-    video_path = _prepare_source(source_url, ws, slug)
+    video_path = _prepare_source(resolved_source, ws, slug)
     duration, width, height, has_audio = _probe_media(video_path)
     print(f"[Analyst] Probed video: {duration:.1f}s ({width}x{height}) | Audio: {has_audio}")
 

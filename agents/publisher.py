@@ -533,6 +533,9 @@ def _upload_instagram_reel(
     dry_run: bool = False,
 ) -> str:
     """Instagram Web pe Reel upload karta hai aur full share/processing complete hone par hi tab close karta hai."""
+    if dry_run:
+        print(f"[Publisher][IG][DRY-RUN] Skipped browser upload: {video_path.name}")
+        return "DRY_RUN_INSTAGRAM_URL"
     page = context.new_page()
     try:
         page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)

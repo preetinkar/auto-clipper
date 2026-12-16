@@ -22,6 +22,7 @@ import inspect
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -120,9 +121,9 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
     import agents.analyst as analyst_mod
 
     video_path = str(source_info.get("video_path") or source_info.get("file") or "")
-    source_url = str(source_info.get("source_url") or source_info.get("url") or "")
-    # Agar SourceResolver ne file already disk par download kar di hai, toh Analyst ko local path do
-    analyst_input = video_path if (video_path and Path(video_path).exists()) else source_url
+    raw_source_url = str(source_info.get("source_url") or source_info.get("url") or "")
+    has_local = bool(video_path and Path(video_path).exists())
+    analyst_input = video_path if has_local else raw_source_url
 
     for fn_name in ("run_analyst", "analyze_video", "analyze_campaign", "run"):
         if hasattr(analyst_mod, fn_name):
@@ -133,7 +134,7 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
                     "video_source": analyst_input,
                     "video_path": analyst_input,
                     "url": analyst_input,
-                    "source_url": source_url,
+                    "source_url": "" if has_local else raw_source_url,
                     "brief": brief,
                     "campaign_brief": brief,
                     "work_dir": work_dir,
@@ -194,7 +195,10 @@ def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Pa
             if search_dir.exists():
                 candidates.extend(sorted(search_dir.glob(f"{slug}*short*.mp4")))
 
-    # 3. Jo clips out_dir se bahar hain unhe out_dir mein move karo
+    # 3. Clips ko isolated stage folder mein move karo (taaki out_dir ka short1 overwrite na ho)
+    stage_dir = work_dir / "rendered"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
     final_clips: list[Path] = []
     seen: set[Path] = set()
     for p in candidates:
@@ -202,13 +206,13 @@ def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Pa
         if not p.exists() or p in seen:
             continue
         seen.add(p)
-        target = (out_dir / p.name).resolve()
+        target = (stage_dir / p.name).resolve()
         if p != target:
             shutil.move(str(p), str(target))
         final_clips.append(target)
 
     if not final_clips:
-        final_clips = sorted(out_dir.glob("*.mp4"))
+        final_clips = sorted(stage_dir.glob("*.mp4"))
     return final_clips
 
 
@@ -453,7 +457,9 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
     # 6. Publish to YouTube / Instagram (auto-respects Scout's YT/IG routing)
     requested_platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
     recommended = [p.strip().lower() for p in (brief.get("recommended_platforms") or []) if p.strip()]
-    if recommended and not args.resume:
+    explicit_platforms_flag = any(arg == "--platforms" or arg.startswith("--platforms=") for arg in sys.argv[1:])
+
+    if recommended and not explicit_platforms_flag:
         requested_platforms = [p for p in requested_platforms if p in recommended]
         _log(f"[Main] Smart platform route ({brief.get('audience_geo', 'Worldwide')}) -> {requested_platforms}")
     published_path = out_dir / "published_clips.json"
