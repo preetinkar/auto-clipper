@@ -29,18 +29,36 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def _find_cached_video(work_dir: Path) -> Path | None:
-    for ext in VIDEO_EXTS:
-        matches = sorted(work_dir.glob(f"source*{ext}"))
-        if matches and matches[0].stat().st_size > 1_000_000:
-            return matches[0]
+def _list_videos_in_dir(folder: Path, max_files: int = 5) -> list[Path]:
+    videos = [
+        p
+        for p in folder.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in VIDEO_EXTS
+        and not p.name.startswith(".")
+        and p.stat().st_size > 500_000
+    ]
+    videos.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return videos[:max_files]
+
+
+def _pick_best_video_in_dir(folder: Path) -> Path | None:
+    vids = _list_videos_in_dir(folder, max_files=1)
+    return vids[0] if vids else None
+
+
+def _find_cached_videos(work_dir: Path) -> list[Path]:
     for sub in ("extracted_assets", "drive_assets"):
         sub_dir = work_dir / sub
         if sub_dir.exists():
-            best = _pick_best_video_in_dir(sub_dir)
-            if best:
-                return best
-    return None
+            vids = _list_videos_in_dir(sub_dir)
+            if vids:
+                return vids
+    for ext in VIDEO_EXTS:
+        matches = sorted(work_dir.glob(f"source*{ext}"))
+        if matches and matches[0].stat().st_size > 1_000_000:
+            return [matches[0]]
+    return []
 
 
 def _is_direct_yt_video(url: str) -> bool:
@@ -188,15 +206,8 @@ def _to_dropbox_direct_url(url: str) -> str:
 
 
 def _pick_best_video_in_dir(folder: Path) -> Path | None:
-    videos = [
-        p
-        for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".") and p.stat().st_size > 500_000
-    ]
-    if not videos:
-        return None
-    videos.sort(key=lambda p: p.stat().st_size, reverse=True)
-    return videos[0]
+    vids = _list_videos_in_dir(folder, max_files=1)
+    return vids[0] if vids else None
 
 
 def _stream_download_url(url: str, work_dir: Path, label: str = "direct") -> Path:
@@ -309,11 +320,12 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
         except Exception:
             pass
 
-    cached = _find_cached_video(work_dir)
-    if cached:
-        _log(f"[SourceResolver] Cached source found -> {cached.name}")
+    cached_vids = _find_cached_videos(work_dir)
+    if cached_vids:
+        _log(f"[SourceResolver] Cached source found -> {len(cached_vids)} video(s): {[v.name for v in cached_vids]}")
         return {
-            "video_path": str(cached.resolve()),
+            "video_path": str(cached_vids[0].resolve()),
+            "video_paths": [str(v.resolve()) for v in cached_vids],
             "source_url": existing_meta.get("source_url", ""),
             "origin": "cache",
         }
@@ -333,11 +345,22 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
         asset_hit = _try_download_provided_assets(asset_links, work_dir)
         if asset_hit:
             video_path, asset_url = asset_hit
+            all_vids = _find_cached_videos(work_dir) or [video_path]
             existing_meta.update(
-                {"source_url": asset_url, "video_path": str(video_path.resolve()), "origin": "provided_asset"}
+                {
+                    "source_url": asset_url,
+                    "video_path": str(all_vids[0].resolve()),
+                    "video_paths": [str(v.resolve()) for v in all_vids],
+                    "origin": "provided_asset",
+                }
             )
             meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            return {"video_path": str(video_path.resolve()), "source_url": asset_url, "origin": "provided_asset"}
+            return {
+                "video_path": str(all_vids[0].resolve()),
+                "video_paths": [str(v.resolve()) for v in all_vids],
+                "source_url": asset_url,
+                "origin": "provided_asset",
+            }
 
     # Priority 2: Direct YouTube / Vimeo / Twitch / Kick links from brief
     direct_yt = [u for u in source_links if _is_direct_yt_video(u)]
@@ -389,6 +412,7 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
                 meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
                 return {
                     "video_path": str(video_path.resolve()),
+                    "video_paths": [str(video_path.resolve())],
                     "source_url": picked["url"],
                     "title": picked["title"],
                     "origin": "youtube_search",
@@ -415,6 +439,7 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
 
     return {
         "video_path": str(video_path.resolve()),
+        "video_paths": [str(video_path.resolve())],
         "source_url": chosen_url,
         "title": chosen_title,
         "origin": origin,

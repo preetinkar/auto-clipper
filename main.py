@@ -372,9 +372,70 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         _log(f"[Main] --resume mode: {len(existing_mp4s)} rendered clip(s) mili, skipping download & edit.")
     else:
         source_info = _run_source_resolver_stage(brief, work_dir)
-        analyst_out = _run_analyst_stage(brief, source_info, work_dir)
         import agents.editor as editor_mod
-        _run_editor_stage(editor_mod, analyst_out, brief, out_dir, work_dir)
+
+        # 3 & 4. Analyst + Editor (supports both single long-form video & multi-file pre-cut folders)
+        target_clips = 3
+        source_paths = [
+            p for p in (source_info.get("video_paths") or [source_info.get("video_path")]) if p and Path(p).exists()
+        ]
+        if not source_paths:
+            source_paths = [str(source_info.get("source_url") or "")]
+
+        rendered_clips: list[Path] = []
+        combined_plan_clips: list[dict] = []
+        campaign_slug = re.sub(r"[^a-z0-9]+", "_", brief.get("campaign_name", "clip").lower()).strip("_")[:24]
+
+        for src_idx, src_path in enumerate(source_paths, start=1):
+            if len(rendered_clips) >= target_clips:
+                break
+
+            # Har pre-cut file ke liye alag sub-workdir taaki plan/words overwrite na hon
+            src_work_dir = (work_dir / f"src_{src_idx}") if len(source_paths) > 1 else work_dir
+            src_work_dir.mkdir(parents=True, exist_ok=True)
+
+            step_source = {
+                **source_info,
+                "video_path": src_path if Path(src_path).exists() else "",
+                "source_url": source_info.get("source_url", "") or src_path,
+            }
+            _log(f"[Main] Processing source {src_idx}/{len(source_paths)} -> {Path(src_path).name}")
+
+            analyst_res = _run_analyst_stage(brief, step_source, src_work_dir)
+            new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir)
+
+            # Plan metadata collect karo
+            plan_clips: list[dict] = []
+            plan_path = Path(analyst_res.get("plan_path", "")) if isinstance(analyst_res, dict) else Path("")
+            if plan_path.exists():
+                plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+                plan_clips = plan_data.get("clips", []) if isinstance(plan_data, dict) else plan_data
+
+            # Non-colliding sequential naam dekar output/<cid>/ mein rakho
+            for idx_in_src, clip_path in enumerate(new_clips):
+                if len(rendered_clips) >= target_clips:
+                    clip_path.unlink(missing_ok=True)
+                    continue
+                clip_num = len(rendered_clips) + 1
+                final_path = out_dir / f"{campaign_slug}_short{clip_num}.mp4"
+                if clip_path.resolve() != final_path.resolve():
+                    shutil.move(str(clip_path), str(final_path))
+                rendered_clips.append(final_path)
+
+                meta = dict(plan_clips[idx_in_src]) if idx_in_src < len(plan_clips) else {}
+                meta["file"] = str(final_path)
+                combined_plan_clips.append(meta)
+
+        if not rendered_clips:
+            raise RuntimeError(f"Output folder mein koi rendered clips nahi mili: {out_dir}")
+
+        # Unified plan file save karo taaki GrowthStrategist ko saari clips ka context mile
+        combined_plan_path = work_dir / f"{campaign_slug}_combined_plan.json"
+        combined_plan_path.write_text(
+            json.dumps({"clips": combined_plan_clips}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        analyst_result = {"plan_path": str(combined_plan_path), "clips": combined_plan_clips}
 
     # 3. Standardize submission_pack.json
     pack = normalize_submission_pack(pack_path, brief, out_dir, work_dir)
