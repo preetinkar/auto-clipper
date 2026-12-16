@@ -668,9 +668,6 @@ def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) ->
 
     auto_assets = list(dict.fromkeys(auto_assets))
     auto_sources = list(dict.fromkeys(auto_sources))
-    doc_drive_links = [u for u in doc_links if "drive.google.com" in u.lower()]
-    doc_yt_links = [u for u in doc_links if "youtube.com/" in u.lower() or "youtu.be/" in u.lower()]
-    source_links = list(dict.fromkeys(source_links + doc_yt_links))
 
     prompt = f"""
 Extract a structured CampaignBrief from this Whop Content Rewards campaign page AND its linked external guidelines.
@@ -723,12 +720,10 @@ Classification rules:
         system_prompt="You extract strict, accurate campaign rules and geo restrictions into JSON.",
     )
     brief.campaign_url = campaign_url
+    brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
     brief.asset_links = list(dict.fromkeys([u for u in brief.asset_links if _is_useful_external_url(u)] + auto_assets))
     brief.drive_asset_links = [u for u in brief.asset_links if "drive.google.com" in u.lower()]
     brief.source_links = list(dict.fromkeys([u for u in brief.source_links if _is_useful_external_url(u)] + auto_sources))
-    brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
-    # Clean source_links: only YouTube/video sources (not IG/TikTok profile URLs)
-    brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower() or any(d in u.lower() for d in ("twitch.tv", "kick.com", "vimeo.com")))]
     brief = _apply_platform_routing(brief)
     brief = _apply_viability_score(brief)
 
