@@ -573,6 +573,15 @@ Instructions:
         if end - start >= 5.0:
             valid_clips.append({**c, "start": round(start, 2), "end": round(end, 2)})
 
+    if duration <= 65.0 and valid_clips:
+        # Pre-cut short source: tukdon mein mat kato, 1 complete cohesive clip rakho
+        first = valid_clips[0]
+        first["start"] = 0.0
+        first["end"] = round(duration, 2)
+        valid_clips = [first]
+    else:
+        valid_clips = [c for c in valid_clips if (float(c["end"]) - float(c["start"])) >= 12.0]
+
     parsed_plan["clips"] = valid_clips
     plan_path = ws / f"{slug}_plan.json"
     plan_path.write_text(json.dumps(parsed_plan, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -582,7 +591,7 @@ Instructions:
     if source_url:
         meta["source_url"] = source_url
     meta["analyst_engine"] = engine_used
-    meta["spoken_language"] = detected_language if "detected_language" in locals() else meta.get("spoken_language", "en")
+    meta.setdefault("spoken_language", "en")
     meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"[Analyst] Done ({analysis_mode})! {len(valid_clips)} clip(s) planned -> {plan_path}")

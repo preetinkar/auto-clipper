@@ -21,6 +21,7 @@ import argparse
 import inspect
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -144,31 +145,71 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
     raise RuntimeError("agents/analyst.py mein koi known entrypoint nahi mila.")
 
 
-def _run_editor_stage(brief: dict, source_info: dict, analyst_out: dict, work_dir: Path, out_dir: Path) -> Any:
-    import agents.editor as editor_mod
+def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Path, work_dir: Path) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    analyst_result = analyst_result if isinstance(analyst_result, dict) else {}
+    payload = {
+        "analyst_output": analyst_result,
+        "analyst_res": analyst_result,
+        "plan_path": analyst_result.get("plan_path"),
+        "video_path": analyst_result.get("video_path"),
+        "words_path": analyst_result.get("words_path"),
+        "brief": brief,
+        "campaign_brief": brief,
+        "output_dir": out_dir,
+        "out_dir": out_dir,
+        "dest_dir": out_dir,
+        "work_dir": work_dir,
+    }
+    res = _call_compat(editor_mod.run_editor, payload)
 
-    analyst_result = analyst_out if isinstance(analyst_out, dict) else {}
-    video_path = Path(source_info.get("video_path") or source_info.get("file") or "")
-    plan_path = Path(analyst_result.get("plan_path") or next(iter(sorted(work_dir.glob("*_plan.json"))), ""))
+    # 1. Agar editor ne paths return kiye hain toh collect karo
+    candidates: list[Path] = []
+    if isinstance(res, (list, tuple)):
+        for item in res:
+            if isinstance(item, dict):
+                for k in ("file", "path", "output_path", "output_file", "video_path"):
+                    val = item.get(k)
+                    if val:
+                        candidates.append(Path(val))
+            elif item:
+                candidates.append(Path(item))
+    elif isinstance(res, dict):
+        for k in ("clips", "rendered_clips", "output_files", "files"):
+            vals = res.get(k) or []
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, dict):
+                        for kk in ("file", "path", "output_path", "output_file", "video_path"):
+                            val = item.get(kk)
+                            if val:
+                                candidates.append(Path(val))
+                    elif item:
+                        candidates.append(Path(item))
 
-    for fn_name in ("run_editor", "render_clips", "edit_clips", "run"):
-        if hasattr(editor_mod, fn_name):
-            return _call_compat(
-                getattr(editor_mod, fn_name),
-                {
-                    "analyst_output": analyst_result,
-                    "analyst_res": analyst_result,
-                    "plan_path": analyst_result.get("plan_path"),
-                    "video_path": analyst_result.get("video_path"),
-                    "words_path": analyst_result.get("words_path"),
-                    "brief": brief,
-                    "campaign_brief": brief,
-                    "output_dir": out_dir,
-                    "work_dir": work_dir,
-                },
-            )
+    # 2. Fallback: agar editor ne root work/ ya work_dir/ mein save kiya ho
+    slug = str(analyst_result.get("video_id") or "").strip()
+    if slug:
+        for search_dir in (ROOT / "work", work_dir):
+            if search_dir.exists():
+                candidates.extend(sorted(search_dir.glob(f"{slug}*short*.mp4")))
 
-    raise RuntimeError("agents/editor.py mein koi known entrypoint nahi mila.")
+    # 3. Jo clips out_dir se bahar hain unhe out_dir mein move karo
+    final_clips: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        p = p.resolve()
+        if not p.exists() or p in seen:
+            continue
+        seen.add(p)
+        target = (out_dir / p.name).resolve()
+        if p != target:
+            shutil.move(str(p), str(target))
+        final_clips.append(target)
+
+    if not final_clips:
+        final_clips = sorted(out_dir.glob("*.mp4"))
+    return final_clips
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +373,8 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
     else:
         source_info = _run_source_resolver_stage(brief, work_dir)
         analyst_out = _run_analyst_stage(brief, source_info, work_dir)
-        _run_editor_stage(brief, source_info, analyst_out, work_dir, out_dir)
+        import agents.editor as editor_mod
+        _run_editor_stage(editor_mod, analyst_out, brief, out_dir, work_dir)
 
     # 3. Standardize submission_pack.json
     pack = normalize_submission_pack(pack_path, brief, out_dir, work_dir)
