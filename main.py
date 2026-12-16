@@ -118,21 +118,25 @@ def _run_source_resolver_stage(brief: dict, work_dir: Path) -> dict:
 def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
     import agents.analyst as analyst_mod
 
-    video_path = Path(source_info.get("video_path") or source_info.get("file") or "")
-    source_url = source_info.get("source_url") or source_info.get("url") or ""
+    video_path = str(source_info.get("video_path") or source_info.get("file") or "")
+    source_url = str(source_info.get("source_url") or source_info.get("url") or "")
+    # Agar SourceResolver ne file already disk par download kar di hai, toh Analyst ko local path do
+    analyst_input = video_path if (video_path and Path(video_path).exists()) else source_url
 
     for fn_name in ("run_analyst", "analyze_video", "analyze_campaign", "run"):
         if hasattr(analyst_mod, fn_name):
             res = _call_compat(
                 getattr(analyst_mod, fn_name),
                 {
+                    "source": analyst_input,
+                    "video_source": analyst_input,
+                    "video_path": analyst_input,
+                    "url": analyst_input,
+                    "source_url": source_url,
                     "brief": brief,
                     "campaign_brief": brief,
-                    "video_path": video_path,
-                    "source_path": video_path,
-                    "source_url": source_url,
                     "work_dir": work_dir,
-                    "output_dir": work_dir,
+                    "workspace": work_dir,
                 },
             )
             return _to_dict(res)
@@ -143,23 +147,24 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
 def _run_editor_stage(brief: dict, source_info: dict, analyst_out: dict, work_dir: Path, out_dir: Path) -> Any:
     import agents.editor as editor_mod
 
+    analyst_result = analyst_out if isinstance(analyst_out, dict) else {}
     video_path = Path(source_info.get("video_path") or source_info.get("file") or "")
-    plan_path = Path(analyst_out.get("plan_path") or next(iter(sorted(work_dir.glob("*_plan.json"))), ""))
+    plan_path = Path(analyst_result.get("plan_path") or next(iter(sorted(work_dir.glob("*_plan.json"))), ""))
 
     for fn_name in ("run_editor", "render_clips", "edit_clips", "run"):
         if hasattr(editor_mod, fn_name):
             return _call_compat(
                 getattr(editor_mod, fn_name),
                 {
+                    "analyst_output": analyst_result,
+                    "analyst_res": analyst_result,
+                    "plan_path": analyst_result.get("plan_path"),
+                    "video_path": analyst_result.get("video_path"),
+                    "words_path": analyst_result.get("words_path"),
                     "brief": brief,
                     "campaign_brief": brief,
-                    "video_path": video_path,
-                    "source_path": video_path,
-                    "plan_path": plan_path,
-                    "plan": analyst_out,
-                    "work_dir": work_dir,
                     "output_dir": out_dir,
-                    "out_dir": out_dir,
+                    "work_dir": work_dir,
                 },
             )
 

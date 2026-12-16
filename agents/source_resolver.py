@@ -34,6 +34,12 @@ def _find_cached_video(work_dir: Path) -> Path | None:
         matches = sorted(work_dir.glob(f"source*{ext}"))
         if matches and matches[0].stat().st_size > 1_000_000:
             return matches[0]
+    for sub in ("extracted_assets", "drive_assets"):
+        sub_dir = work_dir / sub
+        if sub_dir.exists():
+            best = _pick_best_video_in_dir(sub_dir)
+            if best:
+                return best
     return None
 
 
