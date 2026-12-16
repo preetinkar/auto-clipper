@@ -34,6 +34,71 @@ GUIDELINE_DOMAINS = (
     "notion.so",
 )
 
+NOISE_DOMAINS = (
+    "contentrewards.com",
+    "whop.com",
+    "fonts.googleapis.com",
+    "support.google.com",
+    "policies.google.com",
+    "accounts.google.com",
+    "play.google.com",
+    "apps.apple.com",
+    "w3.org",
+    "schema.org",
+)
+
+CLOUD_ASSET_DOMAINS = (
+    "dropbox.com",
+    "drive.google.com",
+    "frame.io",
+    "f.io",
+    "mega.nz",
+    "onedrive.live.com",
+    "1drv.ms",
+    "sharepoint.com",
+    "box.com",
+    "wetransfer.com",
+    "we.tl",
+    "pcloud.link",
+    "gofile.io",
+    "mediafire.com",
+    "icloud.com",
+)
+
+VIDEO_SOURCE_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "twitch.tv",
+    "kick.com",
+    "vimeo.com",
+    "loom.com",
+    "rumble.com",
+    "spotify.com",
+)
+
+
+def _is_useful_external_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    host = urlsplit(u).netloc.lower()
+    if not host or any(nd in host for nd in NOISE_DOMAINS):
+        return False
+    return True
+
+
+def _extract_plain_urls(text: str) -> list[str]:
+    """Agar doc/page mein kisi ne plain text URL paste kiya ho (bina <a href> ke), use bhi pakadta hai."""
+    raw = re.findall(r"https?://[^\s<>\"'\)\]]+", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in raw:
+        clean = u.rstrip(".,;:!?")
+        if _is_useful_external_url(clean) and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
 
 MAX_BUDGET_PCT_SPENT = float(os.getenv("SCOUT_MAX_PCT_SPENT", "80"))
 MIN_REMAINING_BUDGET_USD = float(os.getenv("SCOUT_MIN_REMAINING_USD", "300"))
@@ -64,6 +129,8 @@ class CampaignBrief(BaseModel):
     content_rules: list[str] = Field(default_factory=list)
     forbidden_rules: list[str] = Field(default_factory=list)
     external_guideline_links: list[str] = Field(default_factory=list)
+    only_provided_footage: bool = False  # True agar rules bole "Use ONLY provided footage"
+    asset_links: list[str] = Field(default_factory=list)  # Dropbox, Drive, Frame.io, Mega, OneDrive, direct video links
     drive_asset_links: list[str] = Field(default_factory=list)
     source_links: list[str] = Field(default_factory=list)
     # --- Scout Computed Fields ---
@@ -243,10 +310,7 @@ def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
     notes.append(f"rpm=${rpm:.2f}/1k ({rpm_pts}/15)")
 
     # D. Source & Platform Readiness (15 pts)
-    has_direct_source = any(
-        ("youtube.com" in u.lower() or "youtu.be" in u.lower() or "drive.google.com" in u.lower())
-        for u in (brief.source_links + brief.drive_asset_links)
-    )
+    has_direct_source = bool(brief.source_links or brief.asset_links or brief.drive_asset_links)
     exec_pts = (10 if has_direct_source else 3) + (5 if len(brief.recommended_platforms) >= 2 else 2)
     notes.append(f"exec={exec_pts}/15")
 
@@ -262,8 +326,8 @@ def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
 # External Guidelines Reader (Google Docs / Sheets / Drive / Notion)
 # ---------------------------------------------------------------------------
 
-def _extract_links(page: Page) -> tuple[list[str], list[str]]:
-    """Page se guideline links (Drive/Docs/Notion) aur YouTube source links alag nikalta hai."""
+def _extract_links(page: Page) -> tuple[list[str], list[str], list[str]]:
+    """Page se (guideline_links, asset_links, source_links) alag nikalta hai."""
     raw_links = page.evaluate(
         """() => Array.from(document.querySelectorAll('a[href]'))
             .map(a => a.href)
@@ -271,20 +335,23 @@ def _extract_links(page: Page) -> tuple[list[str], list[str]]:
     ) or []
 
     guideline_links: list[str] = []
+    asset_links: list[str] = []
     source_links: list[str] = []
     seen: set[str] = set()
 
     for url in raw_links:
-        if url in seen:
+        if url in seen or not _is_useful_external_url(url):
             continue
         seen.add(url)
         low = url.lower()
-        if any(dom in low for dom in GUIDELINE_DOMAINS):
+        if any(dom in low for dom in ("docs.google.com", "notion.site", "notion.so")):
             guideline_links.append(url)
-        elif "youtube.com/" in low or "youtu.be/" in low:
+        elif any(dom in low for dom in CLOUD_ASSET_DOMAINS) or re.search(r"\.(mp4|mov|mkv|webm|zip)(\?|$)", low):
+            asset_links.append(url)
+        elif any(dom in low for dom in VIDEO_SOURCE_DOMAINS):
             source_links.append(url)
 
-    return guideline_links[:6], source_links[:6]
+    return guideline_links[:6], asset_links[:10], source_links[:10]
 
 
 def _fetch_google_doc_or_sheet(url: str) -> str:
@@ -310,7 +377,7 @@ def _fetch_google_doc_or_sheet(url: str) -> str:
 
 
 def _extract_google_doc_hyperlinks(url: str) -> list[str]:
-    """Google Doc ke HTML export se clickable anchor text ke peeche chhupe Drive/YouTube links nikalta hai."""
+    """Google Doc ke HTML export se SAARE useful clickable links (Dropbox, Drive, Frame.io, YT, etc.) nikalta hai."""
     m_doc = re.search(r"docs\.google\.com/document/d/([A-Za-z0-9_-]+)", url)
     if not m_doc:
         return []
@@ -319,7 +386,7 @@ def _extract_google_doc_hyperlinks(url: str) -> list[str]:
     try:
         req = urllib.request.Request(html_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw_html = resp.read(300_000).decode("utf-8", errors="ignore")
+            raw_html = resp.read(400_000).decode("utf-8", errors="ignore")
     except Exception:
         return []
 
@@ -327,18 +394,16 @@ def _extract_google_doc_hyperlinks(url: str) -> list[str]:
     seen: set[str] = set()
     for raw_href in re.findall(r'href=["\']([^"\']+)["\']', raw_html, flags=re.I):
         href = html.unescape(raw_href).strip()
-        # Google Docs external links ko google.com/url?q=... mein wrap karta hai — unwrap karo
         if "google.com/url?" in href:
             q_vals = parse_qs(urlsplit(href).query).get("q")
             if q_vals:
                 href = unquote(q_vals[0])
 
-        low = href.lower()
-        if any(d in low for d in ("drive.google.com", "youtube.com/", "youtu.be/")) and href not in seen:
+        if _is_useful_external_url(href) and href not in seen:
             seen.add(href)
             found.append(href)
 
-    return found[:10]
+    return found[:20]
 
 
 def _read_external_guidelines(context: BrowserContext, urls: list[str]) -> tuple[str, list[str]]:
@@ -586,8 +651,23 @@ def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) ->
         )
         or ""
     ).strip()
-    guideline_links, source_links = _extract_links(page)
+    guideline_links, page_asset_links, page_source_links = _extract_links(page)
     external_text, doc_links = _read_external_guidelines(context, guideline_links)
+
+    # Plain-text pasted URLs bhi add karo (page + doc dono se)
+    all_extra_links = list(dict.fromkeys(doc_links + _extract_plain_urls(page_text) + _extract_plain_urls(external_text)))
+
+    auto_assets = list(page_asset_links)
+    auto_sources = list(page_source_links)
+    for u in all_extra_links:
+        low = u.lower()
+        if any(dom in low for dom in CLOUD_ASSET_DOMAINS) or re.search(r"\.(mp4|mov|mkv|webm|zip)(\?|$)", low):
+            auto_assets.append(u)
+        elif any(dom in low for dom in VIDEO_SOURCE_DOMAINS):
+            auto_sources.append(u)
+
+    auto_assets = list(dict.fromkeys(auto_assets))
+    auto_sources = list(dict.fromkeys(auto_sources))
     doc_drive_links = [u for u in doc_links if "drive.google.com" in u.lower()]
     doc_yt_links = [u for u in doc_links if "youtube.com/" in u.lower() or "youtu.be/" in u.lower()]
     source_links = list(dict.fromkeys(source_links + doc_yt_links))
@@ -596,8 +676,10 @@ def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) ->
 Extract a structured CampaignBrief from this Whop Content Rewards campaign page AND its linked external guidelines.
 
 Campaign URL: {campaign_url}
-External Links Found: {guideline_links}
-YouTube/Source Links Found: {source_links}
+External Guideline Links: {guideline_links}
+All Discovered Asset / Footage Links: {auto_assets}
+All Discovered Video / Channel Links: {auto_sources}
+All Other Links Found in Doc: {all_extra_links[:15]}
 
 === CAMPAIGN PAGE TEXT ===
 {page_text[:6500]}
@@ -629,7 +711,8 @@ Classification rules:
 15. `is_auto_clippable` & `clippability_reason`:
     - Set `is_auto_clippable = true` ONLY if the campaign is standard clipping from existing long-form creator content (podcasts, Twitch/Kick/YouTube streams, interviews, YouTube channels, or a provided raw video/Google Drive footage folder).
     - Set `is_auto_clippable = false` if the campaign requires filming original UGC, recording your own app/website screen-recordings (e.g., "show the new Reddit Reviews feature in action", product demos, tutorials), or making custom brand commercials from scratch without raw creator videos.
-16. `drive_asset_links`: ONLY Google Drive video files or footage folders (`drive.google.com`). NEVER put `docs.google.com` guideline documents here.
+16. `asset_links`: Put ALL raw footage / clip folder / cloud download links here regardless of host (Dropbox, Google Drive, Frame.io, OneDrive, Mega, Box, WeTransfer, direct .mp4/.zip URLs). NEVER put guideline Google Docs/Notion links here.
+17. `only_provided_footage`: Set `true` if rules strictly state "Use ONLY the provided footage", "Do not use any clip from outside this brief", or similar; else `false`.
 """
 
     brief, engine = generate_structured(
@@ -640,21 +723,12 @@ Classification rules:
         system_prompt="You extract strict, accurate campaign rules and geo restrictions into JSON.",
     )
     brief.campaign_url = campaign_url
-    brief.drive_asset_links = list(
-        dict.fromkeys(
-            [u for u in brief.drive_asset_links if "drive.google.com" in u.lower()] + doc_drive_links
-        )
-    )
-    brief.source_links = list(
-        dict.fromkeys(
-            [u for u in brief.source_links if "youtube.com/" in u.lower() or "youtu.be/" in u.lower()] + source_links
-        )
-    )
+    brief.asset_links = list(dict.fromkeys([u for u in brief.asset_links if _is_useful_external_url(u)] + auto_assets))
+    brief.drive_asset_links = [u for u in brief.asset_links if "drive.google.com" in u.lower()]
+    brief.source_links = list(dict.fromkeys([u for u in brief.source_links if _is_useful_external_url(u)] + auto_sources))
     brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
-    # Clean source_links: only YouTube (not IG/TikTok profile URLs)
-    brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower())]
-    # Clean drive_asset_links: only Google Drive (not Docs)
-    brief.drive_asset_links = [u for u in brief.drive_asset_links if "drive.google.com" in u.lower()]
+    # Clean source_links: only YouTube/video sources (not IG/TikTok profile URLs)
+    brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower() or any(d in u.lower() for d in ("twitch.tv", "kick.com", "vimeo.com")))]
     brief = _apply_platform_routing(brief)
     brief = _apply_viability_score(brief)
 

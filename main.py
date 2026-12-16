@@ -302,7 +302,7 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
             _log("[Main] Warning: Join button nahi mila, manually verify kar lena.")
 
     # 1.5 Post-Join Re-Scrape: agar pre-join page par source/Drive links gated the toh ab unlock hoke mil jayenge
-    if args.auto_join and not args.dry_run and not brief.get("source_links") and not brief.get("drive_asset_links"):
+    if args.auto_join and not args.dry_run and not brief.get("source_links") and not brief.get("asset_links") and not brief.get("drive_asset_links"):
         _log("[Main] Source/Drive links pre-join empty the — post-join page refresh kar raha hun...")
         from agents.campaign_scout import scout_campaigns
         refreshed = scout_campaigns(limit=1, headless=args.headless, campaign_url=campaign_url)

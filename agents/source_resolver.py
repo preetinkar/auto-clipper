@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.request
+import zipfile
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -167,35 +170,122 @@ def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
     raise RuntimeError(f"Source video download failed after retries: {last_err}")
 
 
-def _try_download_drive_assets(drive_links: list[str], work_dir: Path) -> tuple[Path, str] | None:
-    """Google Drive file ya folder se pehla usable video download karta hai."""
-    for link in drive_links:
-        # 1. Direct Drive file link -> yt-dlp natively handle karta hai
-        if "/file/d/" in link or "open?id=" in link:
-            try:
-                path = _download_with_ytdlp(link, work_dir)
+MAX_DIRECT_DOWNLOAD_BYTES = 1_500_000_000  # 1.5 GB safety cap
+
+
+def _to_dropbox_direct_url(url: str) -> str:
+    """Dropbox share link ko rlkey preserve rakhte hue direct download (?dl=1) mein convert karta hai."""
+    parts = urlsplit(url.strip())
+    q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() not in ("dl", "raw")]
+    q.append(("dl", "1"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), ""))
+
+
+def _pick_best_video_in_dir(folder: Path) -> Path | None:
+    videos = [
+        p
+        for p in folder.rglob("*")
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".") and p.stat().st_size > 500_000
+    ]
+    if not videos:
+        return None
+    videos.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return videos[0]
+
+
+def _stream_download_url(url: str, work_dir: Path, label: str = "direct") -> Path:
+    """HTTP streaming se video file ya folder ZIP download karta hai (Dropbox, direct .mp4, etc.)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    _log(f"[SourceResolver] Streaming ({label}) -> {url}")
+
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        cdisp = resp.headers.get("Content-Disposition") or ""
+        clen = int(resp.headers.get("Content-Length") or "0")
+
+        if "text/html" in ctype:
+            raise RuntimeError(f"Link ne video/zip ke bajay HTML page return kiya ({ctype}).")
+        if clen > MAX_DIRECT_DOWNLOAD_BYTES:
+            raise RuntimeError(f"Archive/file bahut badi hai ({clen / 1e6:.0f} MB > 1500 MB cap).")
+
+        # Filename infer karo
+        m_fn = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cdisp, flags=re.I)
+        fname = Path(m_fn.group(1)).name if m_fn else Path(urlsplit(url).path).name
+        is_zip = "zip" in ctype or fname.lower().endswith(".zip")
+
+        if is_zip:
+            target_path = work_dir / "assets_bundle.zip"
+        else:
+            ext = Path(fname).suffix.lower() if Path(fname).suffix.lower() in VIDEO_EXTS else ".mp4"
+            target_path = work_dir / f"source{ext}"
+
+        downloaded = 0
+        with open(target_path, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > MAX_DIRECT_DOWNLOAD_BYTES:
+                    raise RuntimeError("Download size 1.5 GB safety cap cross kar gaya.")
+                f.write(chunk)
+
+    _log(f"[SourceResolver] Downloaded {downloaded / 1e6:.1f} MB -> {target_path.name}")
+
+    if target_path.suffix.lower() == ".zip":
+        extract_dir = work_dir / "extracted_assets"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(target_path, "r") as zf:
+            zf.extractall(extract_dir)
+        target_path.unlink(missing_ok=True)  # zip delete karke space bachao
+
+        best_vid = _pick_best_video_in_dir(extract_dir)
+        if not best_vid:
+            raise RuntimeError("Extracted ZIP archive mein koi valid video file (.mp4/.mov/.mkv) nahi mili.")
+        _log(f"[SourceResolver] Selected video from ZIP -> {best_vid.name} ({best_vid.stat().st_size / 1e6:.1f} MB)")
+        return best_vid
+
+    return target_path
+
+
+def _try_download_provided_assets(asset_links: list[str], work_dir: Path) -> tuple[Path, str] | None:
+    """Universal provided-footage downloader: Dropbox, Google Drive, Direct MP4/ZIP, aur generic yt-dlp hosts."""
+    for link in asset_links:
+        low = link.lower()
+        try:
+            # 1. Dropbox (single file ya folder — rlkey intact rakhte hue dl=1)
+            if "dropbox.com" in low:
+                direct_url = _to_dropbox_direct_url(link)
+                path = _stream_download_url(direct_url, work_dir, label="dropbox")
                 return path, link
-            except Exception as e:
-                _log(f"[SourceResolver] Direct Drive file download failed ({str(e)[:90]}), trying next...")
-                continue
 
-        # 2. Drive folder link -> optional gdown support (pip install gdown)
-        if "/folders/" in link:
-            try:
-                import gdown  # type: ignore
+            # 2. Google Drive folder (gdown) ya file (yt-dlp)
+            if "drive.google.com" in low:
+                if "/folders/" in low:
+                    import gdown  # type: ignore
 
-                drive_dir = work_dir / "drive_assets"
-                drive_dir.mkdir(parents=True, exist_ok=True)
-                _log(f"[SourceResolver] Fetching Drive folder assets via gdown -> {link}")
-                gdown.download_folder(url=link, output=str(drive_dir), quiet=False, remaining_ok=True)
-                videos = [p for p in drive_dir.rglob("*") if p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 1_000_000]
-                if videos:
-                    videos.sort(key=lambda p: p.stat().st_size, reverse=True)
-                    return videos[0], link
-            except ImportError:
-                _log("[SourceResolver] Drive folder download ke liye `pip install gdown` chahiye — falling back to YouTube source.")
-            except Exception as e:
-                _log(f"[SourceResolver] Drive folder download skipped ({str(e)[:90]}).")
+                    drive_dir = work_dir / "drive_assets"
+                    drive_dir.mkdir(parents=True, exist_ok=True)
+                    _log(f"[SourceResolver] Fetching Drive folder via gdown -> {link}")
+                    gdown.download_folder(url=link, output=str(drive_dir), quiet=False, remaining_ok=True)
+                    best = _pick_best_video_in_dir(drive_dir)
+                    if best:
+                        return best, link
+                else:
+                    return _download_with_ytdlp(link, work_dir), link
+
+            # 3. Direct video / zip URL (S3, Cloudflare R2, Frame.io direct, CDN, etc.)
+            if re.search(r"\.(mp4|mov|mkv|webm|zip)(\?|$)", low):
+                path = _stream_download_url(link, work_dir, label="direct_media")
+                return path, link
+
+            # 4. Generic fallback: yt-dlp (Vimeo, Frame.io, Loom, Streamable, Kick, Twitch, etc.)
+            return _download_with_ytdlp(link, work_dir), link
+
+        except Exception as e:
+            _log(f"[SourceResolver] Asset link failed ({link[:70]}): {str(e)[:120]} — trying next...")
+            continue
+
     return None
 
 
@@ -222,14 +312,28 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
             "origin": "cache",
         }
 
+    asset_links = list(
+        dict.fromkeys([u for u in ((brief.get("asset_links") or []) + (brief.get("drive_asset_links") or [])) if u])
+    )
     source_links = [u for u in (brief.get("source_links") or []) if u]
-    drive_links = [u for u in (brief.get("drive_asset_links") or []) if u]
+    only_provided = bool(brief.get("only_provided_footage", False))
 
     chosen_url = ""
     chosen_title = ""
     origin = ""
 
-    # Priority 1: Direct YouTube video / channel / playlist from CampaignBrief
+    # Priority 1: Provided Cloud / Direct Assets (Dropbox, Drive, Frame.io, Direct MP4/ZIP)
+    if asset_links:
+        asset_hit = _try_download_provided_assets(asset_links, work_dir)
+        if asset_hit:
+            video_path, asset_url = asset_hit
+            existing_meta.update(
+                {"source_url": asset_url, "video_path": str(video_path.resolve()), "origin": "provided_asset"}
+            )
+            meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            return {"video_path": str(video_path.resolve()), "source_url": asset_url, "origin": "provided_asset"}
+
+    # Priority 2: Direct YouTube / Vimeo / Twitch / Kick links from brief
     direct_yt = [u for u in source_links if _is_direct_yt_video(u)]
     if direct_yt:
         chosen_url = direct_yt[0]
@@ -245,14 +349,12 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
             chosen_title = picked["title"]
             origin = "brief_channel_or_playlist"
 
-    # Priority 2: Google Drive asset links (agar YT source_links se kuch na mila ho)
-    if not chosen_url and drive_links:
-        drive_hit = _try_download_drive_assets(drive_links, work_dir)
-        if drive_hit:
-            video_path, drive_url = drive_hit
-            existing_meta.update({"source_url": drive_url, "video_path": str(video_path.resolve()), "origin": "google_drive"})
-            meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            return {"video_path": str(video_path.resolve()), "source_url": drive_url, "origin": "google_drive"}
+    # Priority 3: YouTube search fallback — BLOCKED agar campaign sirf provided footage allow karta hai
+    if not chosen_url and only_provided:
+        raise RuntimeError(
+            "Campaign strictly requires provided footage (`only_provided_footage=True`), "
+            "aur koi provided asset link download nahi ho paya — YouTube search fallback blocked."
+        )
 
     # Priority 3: YouTube search fallback + LLM picker (with DRM/error retry across candidates)
     if not chosen_url:
