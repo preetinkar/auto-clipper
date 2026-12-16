@@ -47,6 +47,8 @@ class CampaignBrief(BaseModel):
     audience_geo: Literal["Worldwide", "US/UK/EU Only", "India Only", "Other Non-English"] = "Worldwide"
     audience_geo_notes: str = "Unspecified"
     content_language: str = "en"
+    is_auto_clippable: bool = True
+    clippability_reason: str = ""
     # --- Budget & Payout Viability Fields ---
     total_budget_usd: float = 0.0
     paid_out_usd: float = 0.0
@@ -99,6 +101,11 @@ def _normalize_accepted_platforms(raw_platforms: list[str]) -> set[str]:
 
 def _apply_platform_routing(brief: CampaignBrief) -> CampaignBrief:
     """YT = Worldwide + US/UK/EU | IG = India + Worldwide | Non-English/Non-Indian = Skip."""
+    if not brief.is_auto_clippable:
+        brief.recommended_platforms = []
+        brief.viability_score = 0
+        brief.skip_reason = f"Not auto-clippable (UGC/custom video): {brief.clippability_reason or 'Requires custom recording'}"
+        return brief
     lang = (brief.content_language or "en").strip().lower()
     is_english = lang.startswith("en")
     is_indian_lang = lang in {"hi", "hinglish", "hindi", "mr", "ta", "te", "kn", "bn", "gu", "pa"}
@@ -441,6 +448,10 @@ Classification rules:
 12. `source_links`: ONLY YouTube channels/playlists/videos (NOT Instagram or TikTok profile links).
 13. `creator_name`: Extract the actual brand, streamer, or creator running the campaign (e.g., "CoreBoys", "TJR", "Reddit"). NEVER use the logged-in user's profile name or sidebar handle.
 14. Do NOT populate `viability_score` or `viability_notes` — leave them as 0 and "".
+15. `is_auto_clippable` & `clippability_reason`:
+    - Set `is_auto_clippable = true` ONLY if the campaign is standard clipping from existing long-form creator content (podcasts, Twitch/Kick/YouTube streams, interviews, YouTube channels, or a provided raw video/Google Drive footage folder).
+    - Set `is_auto_clippable = false` if the campaign requires filming original UGC, recording your own app/website screen-recordings (e.g., "show the new Reddit Reviews feature in action", product demos, tutorials), or making custom brand commercials from scratch without raw creator videos.
+16. `drive_asset_links`: ONLY Google Drive video files or footage folders (`drive.google.com`). NEVER put `docs.google.com` guideline documents here.
 """
 
     brief, engine = generate_structured(
@@ -455,6 +466,8 @@ Classification rules:
     brief.source_links = list(dict.fromkeys(brief.source_links + source_links))
     # Clean source_links: only YouTube (not IG/TikTok profile URLs)
     brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower())]
+    # Clean drive_asset_links: only Google Drive (not Docs)
+    brief.drive_asset_links = [u for u in brief.drive_asset_links if "drive.google.com" in u.lower()]
     brief = _apply_platform_routing(brief)
     brief = _apply_viability_score(brief)
 

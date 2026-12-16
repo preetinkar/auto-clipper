@@ -306,9 +306,15 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         _log("[Main] Source/Drive links pre-join empty the — post-join page refresh kar raha hun...")
         from agents.campaign_scout import scout_campaigns
         refreshed = scout_campaigns(limit=1, headless=args.headless, campaign_url=campaign_url)
+        if not refreshed:
+            _log("[Main] Post-join guidelines failed eligibility check — skipping.")
+            return
         if refreshed:
-            brief.update({k: v for k, v in refreshed[0].items() if v})
+            brief.update({k: v for k, v in refreshed[0].items() if v is not None and v != ""})
             brief_file.write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
+            if brief.get("skip_reason") or not brief.get("is_auto_clippable", True):
+                _log(f"[Main] Post-join guidelines ke baad SKIPPING: {brief.get('skip_reason') or brief.get('clippability_reason')}")
+                return
             _log(
                 f"[Main] Post-join links -> YT/Source: {len(brief.get('source_links') or [])} | "
                 f"Drive: {len(brief.get('drive_asset_links') or [])}"

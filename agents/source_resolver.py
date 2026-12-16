@@ -17,6 +17,7 @@ VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov")
 
 
 class SourceChoice(BaseModel):
+    is_valid_match: bool
     chosen_index: int
     reason: str
 
@@ -98,16 +99,20 @@ Forbidden Rules: {brief.get('forbidden_rules') or 'None'}
 Candidates:
 {json.dumps(indexed, indent=2, ensure_ascii=False)}
 
-Prefer official creator podcasts/interviews/monologues between 8 and 90 minutes with strong spoken content.
-Return `chosen_index` (0 to {len(candidates) - 1}) and a short `reason`.
+STRICT VALIDATION:
+- If NONE of the candidates genuinely match the campaign creator and content rules (for example, unrelated stories/compilations when brand/product footage is required), set `is_valid_match = false` and explain why in `reason`.
+- Only set `is_valid_match = true` if the chosen video is real clippable footage for this exact campaign (ideally 8–90 minutes).
 """
     choice, engine = generate_structured(
         prompt,
         SourceChoice,
         temperature=0.1,
         use_lite_before_groq=True,
-        system_prompt="You select the best source video for short-form clipping. Return valid JSON only.",
+        system_prompt="You validate and select the best source video for clipping. Never pick unrelated videos. Return valid JSON only.",
     )
+    if not choice.is_valid_match:
+        raise RuntimeError(f"Koi valid source video campaign rules match nahi karti ({engine}): {choice.reason}")
+
     idx = choice.chosen_index if 0 <= choice.chosen_index < len(candidates) else 0
     picked = candidates[idx]
     _log(f"[SourceResolver] Picked via {engine}: '{picked['title']}' ({choice.reason})")
@@ -116,28 +121,47 @@ Return `chosen_index` (0 to {len(candidates) - 1}) and a short `reason`.
 
 def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
     out_tmpl = str(work_dir / "source.%(ext)s")
-    ydl_opts = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": out_tmpl,
-        "noplaylist": True,
-        "quiet": False,
-        "no_warnings": True,
-    }
-    _log(f"[SourceResolver] Downloading source -> {url}")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        fname = Path(ydl.prepare_filename(info))
-        mp4_path = fname.with_suffix(".mp4")
-        if mp4_path.exists():
-            return mp4_path
-        if fname.exists():
-            return fname
+    attempts = [
+        {
+            "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+            "extractor_args": {"youtube": {"player_client": ["web", "android"]}},
+        },
+        {
+            "format": "best[height<=1080]/best",
+            "extractor_args": {"youtube": {"player_client": ["tv", "web_safari"]}},
+        },
+    ]
+
+    last_err: Exception | None = None
+    for i, extra in enumerate(attempts, start=1):
+        ydl_opts = {
+            "merge_output_format": "mp4",
+            "outtmpl": out_tmpl,
+            "noplaylist": True,
+            "quiet": False,
+            "no_warnings": True,
+            "retries": 3,
+            "fragment_retries": 3,
+            **extra,
+        }
+        _log(f"[SourceResolver] Downloading source (attempt {i}/{len(attempts)}) -> {url}")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                fname = Path(ydl.prepare_filename(info))
+                mp4_path = fname.with_suffix(".mp4")
+                if mp4_path.exists():
+                    return mp4_path
+                if fname.exists():
+                    return fname
+        except Exception as e:
+            last_err = e
+            _log(f"[SourceResolver] Download attempt {i} failed: {str(e)[:120]}")
 
     cached = _find_cached_video(work_dir)
     if cached:
         return cached
-    raise RuntimeError(f"Download ke baad source video file nahi mili: {work_dir}")
+    raise RuntimeError(f"Source video download failed after retries: {last_err}")
 
 
 def _try_download_drive_assets(drive_links: list[str], work_dir: Path) -> tuple[Path, str] | None:
