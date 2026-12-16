@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 from typing import Literal
@@ -356,22 +357,28 @@ IMPORTANT:
     ]
     client = genai.Client(api_key=api_key)
     for model_name in qa_models:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=parts,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ClipQAResult,
-                    temperature=0.0,
-                ),
-            )
-            qa = ClipQAResult.model_validate_json(resp.text).model_dump()
-            qa["engine"] = model_name
-            _log(f"[VisualQA] {rpath.name} ({model_name}) -> passed={qa['passed']} | issues={qa['issues']}")
-            return qa
-        except Exception as e:
-            _log(f"[VisualQA] {model_name} failed ({str(e)[:80]}), trying next...")
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=parts,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ClipQAResult,
+                        temperature=0.0,
+                    ),
+                )
+                qa = ClipQAResult.model_validate_json(resp.text).model_dump()
+                qa["engine"] = model_name
+                _log(f"[VisualQA] {rpath.name} ({model_name}) -> passed={qa['passed']} | issues={qa['issues']}")
+                return qa
+            except Exception as e:
+                err_s = str(e)
+                if attempt == 0 and ("503" in err_s or "429" in err_s or "UNAVAILABLE" in err_s):
+                    time.sleep(3)
+                    continue
+                _log(f"[VisualQA] {model_name} failed ({err_s[:80]}), trying next...")
+                break
     return {"passed": True, "issues": [], "engine": "qa_fallback"}
 
 

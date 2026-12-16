@@ -510,6 +510,10 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         stale_pub = out_dir / "published_clips.json"
         if stale_pub.exists():
             stale_pub.unlink()
+        # Stale submission_pack.json bhi delete karo taaki GrowthStrategist fresh copy banaye
+        stale_pack = out_dir / "submission_pack.json"
+        if stale_pack.exists():
+            stale_pack.unlink()
 
         # Visual QA gate: galat rendered clips publish/submit se pehle block karo
         from agents.visual_director import verify_rendered_clip
@@ -526,6 +530,9 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
                     qa_passed_plan.append(meta)
                 else:
                     _log(f"[Main][QA-REJECT] Blocking {clip_path.name} from publish/submit -> {qa.get('issues')}")
+                    rej_dir = work_dir / "_qa_rejected"
+                    rej_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(clip_path), str(rej_dir / clip_path.name))
             return qa_passed_clips, qa_passed_plan, qa_reports
 
         qa_passed_clips, qa_passed_plan, qa_reports = _run_qa(rendered_clips, combined_plan_clips, last_directives)
@@ -588,6 +595,19 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         requested_platforms = [p for p in requested_platforms if p in recommended]
         _log(f"[Main] Smart platform route ({brief.get('audience_geo', 'Worldwide')}) -> {requested_platforms}")
     published_path = out_dir / "published_clips.json"
+
+    # Safety filter: submission_pack.json mein sirf wahi clips rakho jin ki .mp4 exist karti ho
+    pack_file = out_dir / "submission_pack.json"
+    if pack_file.exists():
+        try:
+            pack_data = json.loads(pack_file.read_text(encoding="utf-8"))
+            valid_clips = [c for c in (pack_data.get("clips") or []) if c.get("file") and Path(c["file"]).exists()]
+            if len(valid_clips) != len(pack_data.get("clips") or []):
+                pack_data["clips"] = valid_clips
+                pack_file.write_text(json.dumps(pack_data, indent=2, ensure_ascii=False), encoding="utf-8")
+                _log(f"[Main] Synced submission_pack.json -> {len(valid_clips)} existing QA-passed clip(s).")
+        except Exception as e:
+            _log(f"[Main] submission_pack.json sync skipped ({e})")
 
     if args.auto_publish:
         published = publish_campaign_clips(

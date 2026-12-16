@@ -183,8 +183,8 @@ def _build_video_filter(
     if layout_mode == "split_screen_2person":
         top_x = float(d.get("top_x_pct", 0.50))
         bot_x = float(d.get("bottom_x_pct", 0.17))
-        top_y = float(d.get("top_y_pct", 0.45))
-        bot_y = float(d.get("bottom_y_pct", 0.45))
+        top_y = float(d.get("top_y_pct", 0.41))
+        bot_y = float(d.get("bottom_y_pct", 0.41))
         cw = float(d.get("crop_width_pct", 0.34))
         min_h = float(d.get("min_h_pct", 0.68))
 
