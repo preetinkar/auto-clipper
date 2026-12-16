@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import html
 import re
 import urllib.request
+from urllib.parse import parse_qs, unquote, urlsplit
 from pathlib import Path
 from typing import Literal
 
@@ -307,14 +309,51 @@ def _fetch_google_doc_or_sheet(url: str) -> str:
     return ""
 
 
-def _read_external_guidelines(context: BrowserContext, urls: list[str]) -> str:
-    """Drive folders, Docs, Sheets aur Notion links ka combined text nikalta hai."""
+def _extract_google_doc_hyperlinks(url: str) -> list[str]:
+    """Google Doc ke HTML export se clickable anchor text ke peeche chhupe Drive/YouTube links nikalta hai."""
+    m_doc = re.search(r"docs\.google\.com/document/d/([A-Za-z0-9_-]+)", url)
+    if not m_doc:
+        return []
+
+    html_url = f"https://docs.google.com/document/d/{m_doc.group(1)}/export?format=html"
+    try:
+        req = urllib.request.Request(html_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_html = resp.read(300_000).decode("utf-8", errors="ignore")
+    except Exception:
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw_href in re.findall(r'href=["\']([^"\']+)["\']', raw_html, flags=re.I):
+        href = html.unescape(raw_href).strip()
+        # Google Docs external links ko google.com/url?q=... mein wrap karta hai — unwrap karo
+        if "google.com/url?" in href:
+            q_vals = parse_qs(urlsplit(href).query).get("q")
+            if q_vals:
+                href = unquote(q_vals[0])
+
+        low = href.lower()
+        if any(d in low for d in ("drive.google.com", "youtube.com/", "youtu.be/")) and href not in seen:
+            seen.add(href)
+            found.append(href)
+
+    return found[:10]
+
+
+def _read_external_guidelines(context: BrowserContext, urls: list[str]) -> tuple[str, list[str]]:
+    """External links ka text + Google Docs ke andar chhupe Drive/YouTube hyperlinks dono return karta hai."""
     chunks: list[str] = []
+    discovered_links: list[str] = []
+
     for url in urls:
         _log(f"[Scout] Reading external link -> {url}")
         text = _fetch_google_doc_or_sheet(url)
+        doc_links = _extract_google_doc_hyperlinks(url)
+        if doc_links:
+            _log(f"[Scout] Found {len(doc_links)} embedded link(s) inside Google Doc.")
+            discovered_links.extend(doc_links)
 
-        # Drive folder/viewer, Notion, ya private Doc ke liye logged-in tab fallback
         if not text:
             tab = context.new_page()
             try:
@@ -329,7 +368,7 @@ def _read_external_guidelines(context: BrowserContext, urls: list[str]) -> str:
         if text:
             chunks.append(f"=== EXTERNAL LINK: {url} ===\n{text[:4500]}")
 
-    return "\n\n".join(chunks)
+    return "\n\n".join(chunks), list(dict.fromkeys(discovered_links))
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +587,10 @@ def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) ->
         or ""
     ).strip()
     guideline_links, source_links = _extract_links(page)
-    external_text = _read_external_guidelines(context, guideline_links)
+    external_text, doc_links = _read_external_guidelines(context, guideline_links)
+    doc_drive_links = [u for u in doc_links if "drive.google.com" in u.lower()]
+    doc_yt_links = [u for u in doc_links if "youtube.com/" in u.lower() or "youtu.be/" in u.lower()]
+    source_links = list(dict.fromkeys(source_links + doc_yt_links))
 
     prompt = f"""
 Extract a structured CampaignBrief from this Whop Content Rewards campaign page AND its linked external guidelines.
@@ -598,8 +640,17 @@ Classification rules:
         system_prompt="You extract strict, accurate campaign rules and geo restrictions into JSON.",
     )
     brief.campaign_url = campaign_url
+    brief.drive_asset_links = list(
+        dict.fromkeys(
+            [u for u in brief.drive_asset_links if "drive.google.com" in u.lower()] + doc_drive_links
+        )
+    )
+    brief.source_links = list(
+        dict.fromkeys(
+            [u for u in brief.source_links if "youtube.com/" in u.lower() or "youtu.be/" in u.lower()] + source_links
+        )
+    )
     brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
-    brief.source_links = list(dict.fromkeys(brief.source_links + source_links))
     # Clean source_links: only YouTube (not IG/TikTok profile URLs)
     brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower())]
     # Clean drive_asset_links: only Google Drive (not Docs)

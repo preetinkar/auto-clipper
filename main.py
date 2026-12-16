@@ -289,7 +289,7 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
             f"[Main] SKIPPING '{brief.get('campaign_name', cid)}' -> "
             f"Geo-restricted ({geo_rule}). Override ke liye --allow-geo-restricted lagao."
         )
-        return
+        return False
 
     # 1. Join Campaign (pehle join karo taaki closed/full campaign pe time waste na ho)
     if args.auto_join:
@@ -308,13 +308,13 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         refreshed = scout_campaigns(limit=1, headless=args.headless, campaign_url=campaign_url)
         if not refreshed:
             _log("[Main] Post-join guidelines failed eligibility check — skipping.")
-            return
+            return False
         if refreshed:
             brief.update({k: v for k, v in refreshed[0].items() if v is not None and v != ""})
             brief_file.write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
             if brief.get("skip_reason") or not brief.get("is_auto_clippable", True):
                 _log(f"[Main] Post-join guidelines ke baad SKIPPING: {brief.get('skip_reason') or brief.get('clippability_reason')}")
-                return
+                return False
             _log(
                 f"[Main] Post-join links -> YT/Source: {len(brief.get('source_links') or [])} | "
                 f"Drive: {len(brief.get('drive_asset_links') or [])}"
@@ -372,6 +372,8 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
             )
             _log(f"[Main] Submitter results -> {sub_res}")
 
+    return True
+
 
 def _load_resume_brief(campaign_id: str) -> dict:
     brief_file = WORK_DIR / campaign_id / "campaign_brief.json"
@@ -416,14 +418,39 @@ def main() -> None:
 
     if args.resume:
         briefs = [_load_resume_brief(args.resume.strip())]
-    else:
-        briefs = _run_scout_stage(limit=args.limit, headless=args.headless)
-        if not briefs:
-            _log("[Main] Scout ko koi eligible campaign nahi mila.")
-            return
+        succeeded = 0
+        for brief in briefs:
+            if succeeded >= args.limit:
+                break
+            try:
+                ok = process_campaign(brief, args)
+                if ok is not False:
+                    succeeded += 1
+            except Exception as e:
+                _log(
+                    f"[Main][FAIL] Campaign '{brief.get('campaign_name', 'unknown')}' failed: {e}\n"
+                    "[Main] Shifting automatically to next ranked campaign..."
+                )
+        return
 
-    for brief in briefs[: args.limit]:
-        process_campaign(brief, args)
+    briefs = _run_scout_stage(limit=max(args.limit * 3, 3), headless=args.headless)
+    if not briefs:
+        _log("[Main] Scout ko koi eligible campaign nahi mila.")
+        return
+
+    succeeded = 0
+    for brief in briefs:
+        if succeeded >= args.limit:
+            break
+        try:
+            ok = process_campaign(brief, args)
+            if ok is not False:
+                succeeded += 1
+        except Exception as e:
+            _log(
+                f"[Main][FAIL] Campaign '{brief.get('campaign_name', 'unknown')}' failed: {e}\n"
+                "[Main] Shifting automatically to next ranked campaign..."
+            )
 
 
 if __name__ == "__main__":

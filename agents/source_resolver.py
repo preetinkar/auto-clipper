@@ -123,12 +123,12 @@ def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
     out_tmpl = str(work_dir / "source.%(ext)s")
     attempts = [
         {
-            "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-            "extractor_args": {"youtube": {"player_client": ["web", "android"]}},
+            # Default yt-dlp client + koi strict ext=mp4 lock nahi (merge_output_format mp4 bana dega)
+            "format": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
         },
         {
-            "format": "best[height<=1080]/best",
-            "extractor_args": {"youtube": {"player_client": ["tv", "web_safari"]}},
+            "format": "b[height<=1080]/b",
+            "extractor_args": {"youtube": {"player_client": ["mweb", "web"]}},
         },
     ]
 
@@ -156,7 +156,10 @@ def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
                     return fname
         except Exception as e:
             last_err = e
-            _log(f"[SourceResolver] Download attempt {i} failed: {str(e)[:120]}")
+            err_msg = str(e)
+            _log(f"[SourceResolver] Download attempt {i} failed: {err_msg[:120]}")
+            if "drm protected" in err_msg.lower():
+                raise RuntimeError(f"DRM_PROTECTED: {url}") from e
 
     cached = _find_cached_video(work_dir)
     if cached:
@@ -251,20 +254,45 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
             meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
             return {"video_path": str(video_path.resolve()), "source_url": drive_url, "origin": "google_drive"}
 
-    # Priority 3: YouTube search fallback + LLM picker
+    # Priority 3: YouTube search fallback + LLM picker (with DRM/error retry across candidates)
     if not chosen_url:
         raw_name = (brief.get("campaign_name") or brief.get("creator_name") or "").strip()
         clean_name = re.sub(r"\b(clipping|clips|campaign|launch|release)\b", "", raw_name, flags=re.I)
         clean_name = " ".join(clean_name.split()) or raw_name
         query = f"ytsearch6:{clean_name}"
         _log(f"[SourceResolver] Searching YouTube -> {query}")
-        search_candidates = _extract_yt_candidates(query, max_items=6)
-        if not search_candidates:
+        remaining = _extract_yt_candidates(query, max_items=6)
+        if not remaining:
             raise RuntimeError(f"Source video nahi mili for '{clean_name}'.")
-        picked = _pick_best_candidate_via_llm(brief, search_candidates)
-        chosen_url = picked["url"]
-        chosen_title = picked["title"]
-        origin = "youtube_search"
+
+        last_err: Exception | None = None
+        for attempt_idx in range(min(3, len(remaining))):
+            picked = _pick_best_candidate_via_llm(brief, remaining)
+            try:
+                video_path = _download_with_ytdlp(picked["url"], work_dir)
+                existing_meta.update(
+                    {
+                        "source_url": picked["url"],
+                        "source_title": picked["title"],
+                        "video_path": str(video_path.resolve()),
+                        "origin": "youtube_search",
+                    }
+                )
+                meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+                return {
+                    "video_path": str(video_path.resolve()),
+                    "source_url": picked["url"],
+                    "title": picked["title"],
+                    "origin": "youtube_search",
+                }
+            except Exception as e:
+                last_err = e
+                _log(f"[SourceResolver] Candidate {attempt_idx + 1} failed ({str(e)[:100]}), trying next candidate...")
+                remaining = [c for c in remaining if c["url"] != picked["url"]]
+                if not remaining:
+                    break
+
+        raise RuntimeError(f"Saare YouTube candidates fail ho gaye (DRM/download error): {last_err}")
 
     video_path = _download_with_ytdlp(chosen_url, work_dir)
     existing_meta.update(
