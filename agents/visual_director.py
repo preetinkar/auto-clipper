@@ -192,15 +192,19 @@ Raw Video Metadata:
 DECISION RULES (BE STRICT AND ACCURATE):
 1. `has_existing_captions`, `existing_captions_position`, `add_captions`, & `caption_position`:
    - Inspect all 5 frames for burned-in subtitles and set `existing_captions_position` ("bottom", "center", "top", or "none").
+   - DISTINGUISH SUBTITLES FROM TICKERS: Broadcast/news/sponsor lower-third banners or scrolling tickers at the bottom are NOT spoken subtitles. Only set `has_existing_captions = true` if actual spoken words are burned in as subtitles.
    - Look closely at ALL 5 video frames. Check the bottom and center area of ALL 5 frames carefully for ANY burned-in words/subtitles. If subtitle/caption text is ALREADY visible on the video, set `has_existing_captions = true`.
-   - If `layout_mode == "split_screen_2person"` AND existing captions are at `"bottom"`: the split-screen vertical crop will CUT OFF the raw bottom captions, so set `add_captions = true` and `caption_position = "center"` (so fresh captions sit cleanly on the middle divider seam).
+   - When `layout_mode == "split_screen_2person"`, the vertical crop removes any bottom ticker/subtitles automatically, so set `add_captions = true` and `caption_position = "center"` (unless guidelines forbid captions).
    - If `layout_mode != "split_screen_2person"` AND `has_existing_captions = true`, set `add_captions = false` to avoid double captions.
-   - If `existing_captions_position == "center"`, always set `add_captions = false`.
+   - If `existing_captions_position == "center"` AND `layout_mode != "split_screen_2person"`, always set `add_captions = false`.
    - If no captions exist in the frames, set `add_captions = true` UNLESS the PDF/rules explicitly say no captions/text on screen.
 2. `layout_mode` & split coordinates:
    - If the video is already vertical (height > width), set `is_already_vertical = true` and `layout_mode = "single_center"`.
    - Look at BOTH the attached PDF layout diagrams/screenshots AND the 5 video frames:
      * If the raw frames show 2 or 3 people sitting side-by-side in the same landscape shot (e.g., podcast table/couch with guest + interviewer(s)), choose `"split_screen_2person"`.
+     * MULTI-PERSON / 3-BOX LIVESTREAMS: If the raw landscape frames show 2 or 3 camera boxes side-by-side (even if there is a bottom sponsor ticker), ALWAYS choose `layout_mode = "split_screen_2person"`.
+       - For a 3-box horizontal layout, set `crop_width_pct` to `0.32` (tight inside one box so adjacent camera borders do not bleed in).
+       - For a 2-person wide shot, set `crop_width_pct` to `0.48`.
      * Set `top_x_pct` to the horizontal position (0.0-1.0) of the main guest/speaker, `bottom_x_pct` to the interviewer/co-host, and `crop_width_pct` to ~0.50 (if 2 people) or ~0.40 (if 3 people).
      * Choose `"single_center"` ONLY when the raw frames show a single centered person per shot.
      * Choose `"full_frame_blur_bg"` if on-screen UI/text across the full width must remain readable.
@@ -217,7 +221,7 @@ DECISION RULES (BE STRICT AND ACCURATE):
     api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     models_to_try = [
         m.strip()
-        for m in (os.getenv("VISUAL_DIRECTOR_MODELS") or "gemini-3.5-flash-lite,gemini-3.5-flash").split(",")
+        for m in (os.getenv("VISUAL_DIRECTOR_MODELS") or "gemini-3.5-flash,gemini-3.5-flash-lite").split(",")
         if m.strip()
     ]
 
@@ -294,6 +298,8 @@ def verify_rendered_clip(
     # 2. Extract 2 frames from the RENDERED video (30%, 70%)
     qa_dir = Path(work_dir) / f"_qa_{rpath.stem}"
     qa_dir.mkdir(parents=True, exist_ok=True)
+    for old in qa_dir.glob("qa_*.jpg"):
+        old.unlink(missing_ok=True)
     frames: list[bytes] = []
     for idx, pct in enumerate((0.30, 0.70), start=1):
         out_jpg = qa_dir / f"qa_{idx}.jpg"
@@ -323,11 +329,16 @@ FAIL (`passed=false`) if ANY of these are true:
 2. Expected `split_screen_2person` was NOT applied (only 1 panel instead of 2 stacked panels).
 3. Main speaker's face is cut in half or awkwardly cropped out (`faces_properly_framed=false`).
 4. Huge unintended black bars, stretched/squished video, or forbidden watermark present.
+
+IMPORTANT:
+- Do NOT confuse broadcast/news/sponsor lower-third banners or background wall text with spoken subtitles.
+- Only set `has_double_captions = true` if TWO SEPARATE sets of spoken dialogue subtitles overlap on screen.
+- If expected layout_mode == `split_screen_2person`, verify there are 2 stacked panels (top + bottom) with clean framing.
 """
     parts = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in frames] + [prompt]
     qa_models = [
         m.strip()
-        for m in (os.getenv("VISUAL_DIRECTOR_MODELS") or "gemini-3.5-flash-lite,gemini-3.5-flash").split(",")
+        for m in (os.getenv("VISUAL_DIRECTOR_MODELS") or "gemini-3.5-flash,gemini-3.5-flash-lite").split(",")
         if m.strip()
     ]
     client = genai.Client(api_key=api_key)

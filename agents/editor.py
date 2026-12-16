@@ -134,17 +134,17 @@ def _build_video_filter(
 
     if layout_mode == "split_screen_2person":
         top_x = max(0.10, min(0.90, float(d.get("top_x_pct", 0.50))))
-        bot_x = max(0.10, min(0.90, float(d.get("bottom_x_pct", 0.20))))
-        cw = max(0.30, min(0.60, float(d.get("crop_width_pct", 0.45))))
+        bot_x = max(0.10, min(0.90, float(d.get("bottom_x_pct", 0.17))))
+        cw = max(0.28, min(0.60, float(d.get("crop_width_pct", 0.34))))
 
-        # Safe horizontal crop around speaker/interviewer + slight upper-center bias (0.35) so heads never chop
         top_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{top_x:.3f}-ow/2))':y=0"
         bot_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{bot_x:.3f}-ow/2))':y=0"
 
+        # *0.15 bias -> 1080p mein y≈65..715 dikhega: heads centered, bottom sponsor ticker 100% cropped out
         fc = (
             "[0:v]split=2[l][r];"
-            f"[l]{top_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.35[top];"
-            f"[r]{bot_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.35[bot];"
+            f"[l]{top_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.15,setsar=1[top];"
+            f"[r]{bot_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.15,setsar=1[bot];"
             f"[top][bot]vstack=inputs=2{sub_suffix}[vout]"
         )
         return fc, True
@@ -321,8 +321,7 @@ def run_editor(
 
     # Split-screen crop bottom ~30% kaat deta hai -> raw bottom captions gayab ho jate hain, toh fresh center captions lagao
     if layout_mode == "split_screen_2person" and not captions_forbidden:
-        if not add_captions and raw_cap_pos in ("bottom", "none"):
-            add_captions = True
+        add_captions = True
         caption_position = "center"
 
     final_outputs: list[dict] = []
