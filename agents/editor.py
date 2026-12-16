@@ -36,9 +36,12 @@ def generate_ass_subtitles(
     clip_end: float,
     ass_path: Path,
     watermark_text: str | None = None,
+    caption_position: str = "bottom",
 ) -> bool:
     """3-word chunks mein active word yellow highlight ke saath .ass file banata hai."""
     clip_dur = max(0.5, clip_end - clip_start)
+    alignment = 5 if caption_position == "center" else 2
+    margin_v = 0 if caption_position == "center" else 340
     clip_words = [
         {
             "word": w["word"],
@@ -51,7 +54,7 @@ def generate_ass_subtitles(
         and str(w.get("word", "")).strip()
     ]
 
-    header = """[Script Info]
+    header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
@@ -59,7 +62,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,360,1
+Style: Default,Arial,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,{alignment},60,60,{margin_v},1
 Style: Watermark,Arial,36,&H55FFFFFF,&H55FFFFFF,&H66000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,8,40,40,120,1
 
 [Events]
@@ -311,6 +314,16 @@ def run_editor(
     top_x_pct = float(directives.get("top_x_pct", 0.50))
     bottom_x_pct = float(directives.get("bottom_x_pct", 0.20))
     crop_width_pct = float(directives.get("crop_width_pct", 0.45))
+    caption_position = str(directives.get("caption_position", "bottom"))
+    raw_cap_pos = str(directives.get("existing_captions_position", "bottom"))
+    avoid_list = " ".join(directives.get("avoid_on_screen") or []).lower()
+    captions_forbidden = any(k in avoid_list for k in ("no caption", "no subtitle", "no text"))
+
+    # Split-screen crop bottom ~30% kaat deta hai -> raw bottom captions gayab ho jate hain, toh fresh center captions lagao
+    if layout_mode == "split_screen_2person" and not captions_forbidden:
+        if not add_captions and raw_cap_pos in ("bottom", "none"):
+            add_captions = True
+        caption_position = "center"
 
     final_outputs: list[dict] = []
 
@@ -346,7 +359,7 @@ def run_editor(
         )
 
         # Step 2: Word-level animated .ass captions (agar speech ya watermark ho)
-        has_ass = generate_ass_subtitles(words if add_captions else [], start, end, ass_path, watermark_text=watermark_text)
+        has_ass = generate_ass_subtitles(words if add_captions else [], start, end, ass_path, watermark_text=watermark_text, caption_position=caption_position)
 
         # Step 3: 9:16 face-tracking crop + optional subtitle burn
         burn_ass = has_ass and (add_captions or bool(watermark_text))

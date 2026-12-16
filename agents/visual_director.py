@@ -59,6 +59,10 @@ class EditDirectives(BaseModel):
         le=0.60,
         description="Width fraction of the landscape frame to crop per person (~0.50 for 2 people side-by-side, ~0.38-0.42 for 3 people side-by-side).",
     )
+    existing_captions_position: Literal["none", "bottom", "center", "top"] = Field(
+        default="none",
+        description="Where the existing burned-in captions sit in the raw frame ('bottom', 'center', 'top', or 'none').",
+    )
     caption_position: Literal["bottom", "center", "top"] = "bottom"
     must_keep_elements: list[str] = Field(default_factory=list)
     avoid_on_screen: list[str] = Field(default_factory=list)
@@ -186,8 +190,12 @@ Raw Video Metadata:
 - Text Forbidden Rules: {brief.get('forbidden_rules') or []}
 
 DECISION RULES (BE STRICT AND ACCURATE):
-1. `has_existing_captions` & `add_captions`:
-   - Look closely at ALL 5 video frames. Check the bottom and center area of ALL 5 frames carefully for ANY burned-in words/subtitles. If subtitle/caption text is ALREADY visible on the video, set `has_existing_captions = true` and `add_captions = false` (NEVER stack double captions!).
+1. `has_existing_captions`, `existing_captions_position`, `add_captions`, & `caption_position`:
+   - Inspect all 5 frames for burned-in subtitles and set `existing_captions_position` ("bottom", "center", "top", or "none").
+   - Look closely at ALL 5 video frames. Check the bottom and center area of ALL 5 frames carefully for ANY burned-in words/subtitles. If subtitle/caption text is ALREADY visible on the video, set `has_existing_captions = true`.
+   - If `layout_mode == "split_screen_2person"` AND existing captions are at `"bottom"`: the split-screen vertical crop will CUT OFF the raw bottom captions, so set `add_captions = true` and `caption_position = "center"` (so fresh captions sit cleanly on the middle divider seam).
+   - If `layout_mode != "split_screen_2person"` AND `has_existing_captions = true`, set `add_captions = false` to avoid double captions.
+   - If `existing_captions_position == "center"`, always set `add_captions = false`.
    - If no captions exist in the frames, set `add_captions = true` UNLESS the PDF/rules explicitly say no captions/text on screen.
 2. `layout_mode` & split coordinates:
    - If the video is already vertical (height > width), set `is_already_vertical = true` and `layout_mode = "single_center"`.
@@ -317,24 +325,30 @@ FAIL (`passed=false`) if ANY of these are true:
 4. Huge unintended black bars, stretched/squished video, or forbidden watermark present.
 """
     parts = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in frames] + [prompt]
+    qa_models = [
+        m.strip()
+        for m in (os.getenv("VISUAL_DIRECTOR_MODELS") or "gemini-3.5-flash-lite,gemini-3.5-flash").split(",")
+        if m.strip()
+    ]
     client = genai.Client(api_key=api_key)
-    try:
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=parts,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ClipQAResult,
-                temperature=0.0,
-            ),
-        )
-        qa = ClipQAResult.model_validate_json(resp.text).model_dump()
-        qa["engine"] = "gemini-3.5-flash-lite"
-        _log(f"[VisualQA] {rpath.name} -> passed={qa['passed']} | issues={qa['issues']}")
-        return qa
-    except Exception as e:
-        _log(f"[VisualQA] QA check skipped ({str(e)[:80]})")
-        return {"passed": True, "issues": [], "engine": "qa_fallback"}
+    for model_name in qa_models:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=parts,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ClipQAResult,
+                    temperature=0.0,
+                ),
+            )
+            qa = ClipQAResult.model_validate_json(resp.text).model_dump()
+            qa["engine"] = model_name
+            _log(f"[VisualQA] {rpath.name} ({model_name}) -> passed={qa['passed']} | issues={qa['issues']}")
+            return qa
+        except Exception as e:
+            _log(f"[VisualQA] {model_name} failed ({str(e)[:80]}), trying next...")
+    return {"passed": True, "issues": [], "engine": "qa_fallback"}
 
 
 def main() -> None:
