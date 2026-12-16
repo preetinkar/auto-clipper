@@ -136,6 +136,7 @@ def _apply_platform_routing(brief: CampaignBrief) -> CampaignBrief:
 def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
     """Budget drain risk, min-views achievability aur RPM ke basis par filter & 0-100 score deta hai."""
     if brief.skip_reason:
+        brief.viability_score = 0
         return brief
 
     # 1. Missing budget math derive karo
@@ -152,18 +153,22 @@ def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
     # 2. Hard Reject Gates (high risk of budget draining before payout)
     if brief.budget_pct_spent >= MAX_BUDGET_PCT_SPENT:
         brief.skip_reason = f"Budget almost finished ({brief.budget_pct_spent:.1f}% spent)"
+        brief.viability_score = 0
         return brief
 
     if 0 < brief.remaining_budget_usd < MIN_REMAINING_BUDGET_USD:
         brief.skip_reason = f"Remaining budget too low (${brief.remaining_budget_usd:,.0f})"
+        brief.viability_score = 0
         return brief
 
     if brief.min_views_required > MAX_MIN_VIEWS_REQUIRED:
         brief.skip_reason = f"Min views threshold too high ({brief.min_views_required:,} > {MAX_MIN_VIEWS_REQUIRED:,})"
+        brief.viability_score = 0
         return brief
 
     if 0 <= brief.days_remaining < 3:
         brief.skip_reason = f"Deadline too close ({brief.days_remaining} day(s) left)"
+        brief.viability_score = 0
         return brief
 
     pool_slots: float | None = None
@@ -175,6 +180,7 @@ def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
                 f"Pool too tight: only ~{pool_slots:.0f} min-payout slots left "
                 f"(${brief.remaining_budget_usd:,.0f} @ ${brief.rpm_usd}/1k)"
             )
+            brief.viability_score = 0
             return brief
 
     # 3. Viability Score (0-100)
@@ -392,7 +398,12 @@ def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) ->
             except Exception:
                 pass
 
-    page_text = (page.locator("body").inner_text(timeout=8000) or "").strip()
+    page_text = (
+        page.evaluate(
+            "() => (document.querySelector('main') || document.body).innerText || ''"
+        )
+        or ""
+    ).strip()
     guideline_links, source_links = _extract_links(page)
     external_text = _read_external_guidelines(context, guideline_links)
 
@@ -428,6 +439,8 @@ Classification rules:
 10. `min_views_required`: Minimum views needed per video/clip to qualify for payout (e.g. "10,000 views minimum" -> 10000; 0 if none stated).
 11. `days_remaining`: Days left before campaign end date if explicitly shown, else -1.
 12. `source_links`: ONLY YouTube channels/playlists/videos (NOT Instagram or TikTok profile links).
+13. `creator_name`: Extract the actual brand, streamer, or creator running the campaign (e.g., "CoreBoys", "TJR", "Reddit"). NEVER use the logged-in user's profile name or sidebar handle.
+14. Do NOT populate `viability_score` or `viability_notes` — leave them as 0 and "".
 """
 
     brief, engine = generate_structured(

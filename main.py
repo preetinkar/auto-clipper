@@ -301,6 +301,19 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         if status == "not_found" and not args.dry_run:
             _log("[Main] Warning: Join button nahi mila, manually verify kar lena.")
 
+    # 1.5 Post-Join Re-Scrape: agar pre-join page par source/Drive links gated the toh ab unlock hoke mil jayenge
+    if args.auto_join and not args.dry_run and not brief.get("source_links") and not brief.get("drive_asset_links"):
+        _log("[Main] Source/Drive links pre-join empty the — post-join page refresh kar raha hun...")
+        from agents.campaign_scout import scout_campaigns
+        refreshed = scout_campaigns(limit=1, headless=args.headless, campaign_url=campaign_url)
+        if refreshed:
+            brief.update({k: v for k, v in refreshed[0].items() if v})
+            brief_file.write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
+            _log(
+                f"[Main] Post-join links -> YT/Source: {len(brief.get('source_links') or [])} | "
+                f"Drive: {len(brief.get('drive_asset_links') or [])}"
+            )
+
     # 2. Source Resolve -> Analyst -> Editor (skip agar --resume aur rendered clips pehle se ready hon)
     existing_mp4s = list(out_dir.glob("*.mp4"))
     if args.resume and existing_mp4s:
