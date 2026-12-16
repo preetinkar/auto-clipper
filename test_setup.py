@@ -1,9 +1,10 @@
 import os
 import shutil
-from anyio import Path
+from pathlib import Path
+
 from dotenv import load_dotenv
-from groq import Groq
 from google import genai
+from groq import Groq
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -38,10 +39,11 @@ def check_setup():
         return
 
     try:
-        res = genai.Client().models.generate_content(
-            model="gemini-3.8-flash",
-            contents="Reply with one word: READY"
-        )
+        with genai.Client() as gemini_client:
+            res = gemini_client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents="Reply with one word: READY",
+            )
         print(f"[OK] Gemini API connected! Response: {res.text.strip()}")
     except Exception as e:
         print(f"[FAIL] Gemini API error: {e}")

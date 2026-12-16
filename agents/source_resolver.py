@@ -188,9 +188,9 @@ def _download_with_ytdlp(url: str, work_dir: Path) -> Path:
             if "drm protected" in err_msg.lower():
                 raise RuntimeError(f"DRM_PROTECTED: {url}") from e
 
-    cached = _find_cached_video(work_dir)
+    cached = _find_cached_videos(work_dir)
     if cached:
-        return cached
+        return cached[0]
     raise RuntimeError(f"Source video download failed after retries: {last_err}")
 
 

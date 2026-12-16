@@ -134,7 +134,7 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
                     "video_source": analyst_input,
                     "video_path": analyst_input,
                     "url": analyst_input,
-                    "source_url": "" if has_local else raw_source_url,
+                    "source_url": analyst_input,
                     "brief": brief,
                     "campaign_brief": brief,
                     "work_dir": work_dir,
@@ -146,7 +146,7 @@ def _run_analyst_stage(brief: dict, source_info: dict, work_dir: Path) -> dict:
     raise RuntimeError("agents/analyst.py mein koi known entrypoint nahi mila.")
 
 
-def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Path, work_dir: Path) -> list[Path]:
+def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Path, work_dir: Path, edit_directives: dict | None = None) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     analyst_result = analyst_result if isinstance(analyst_result, dict) else {}
     payload = {
@@ -161,6 +161,8 @@ def _run_editor_stage(editor_mod, analyst_result: dict, brief: dict, out_dir: Pa
         "out_dir": out_dir,
         "dest_dir": out_dir,
         "work_dir": work_dir,
+        "edit_directives": edit_directives,
+        "directives": edit_directives,
     }
     res = _call_compat(editor_mod.run_editor, payload)
 
@@ -388,6 +390,7 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
 
         rendered_clips: list[Path] = []
         combined_plan_clips: list[dict] = []
+        last_directives: dict = {}
         campaign_slug = re.sub(r"[^a-z0-9]+", "_", brief.get("campaign_name", "clip").lower()).strip("_")[:24]
 
         for src_idx, src_path in enumerate(source_paths, start=1):
@@ -405,8 +408,15 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
             }
             _log(f"[Main] Processing source {src_idx}/{len(source_paths)} -> {Path(src_path).name}")
 
+            from agents.visual_director import analyze_visual_directives
+
+            edit_directives = {}
+            if Path(src_path).exists():
+                edit_directives = analyze_visual_directives(brief, src_path, src_work_dir)
+            last_directives = edit_directives or {}
+
             analyst_res = _run_analyst_stage(brief, step_source, src_work_dir)
-            new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir)
+            new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir, edit_directives=edit_directives)
 
             # Plan metadata collect karo
             plan_clips: list[dict] = []
@@ -429,6 +439,29 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
                 meta = dict(plan_clips[idx_in_src]) if idx_in_src < len(plan_clips) else {}
                 meta["file"] = str(final_path)
                 combined_plan_clips.append(meta)
+
+        # Stale published_clips.json delete karo taaki purane URLs submit na hon
+        stale_pub = out_dir / "published_clips.json"
+        if stale_pub.exists():
+            stale_pub.unlink()
+
+        # Visual QA gate: galat rendered clips publish/submit se pehle block karo
+        from agents.visual_director import verify_rendered_clip
+
+        qa_passed_clips: list[Path] = []
+        qa_passed_plan: list[dict] = []
+        for clip_path, meta in zip(rendered_clips, combined_plan_clips):
+            qa = verify_rendered_clip(brief, last_directives, clip_path, work_dir)
+            if qa.get("passed"):
+                qa_passed_clips.append(clip_path)
+                qa_passed_plan.append(meta)
+            else:
+                _log(f"[Main][QA-REJECT] Blocking {clip_path.name} from publish/submit -> {qa.get('issues')}")
+
+        if not qa_passed_clips:
+            raise RuntimeError("Saare rendered clips Visual QA mein fail ho gaye — publish/submit aborted.")
+        rendered_clips = qa_passed_clips
+        combined_plan_clips = qa_passed_plan
 
         if not rendered_clips:
             raise RuntimeError(f"Output folder mein koi rendered clips nahi mili: {out_dir}")
@@ -474,7 +507,9 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         _log(f"[Main] Publisher finished for {len(published)} clip(s).")
 
     # 7. Submit live URLs to Content Rewards
-    if args.auto_submit:
+    if args.dry_run and not args.auto_submit:
+        _log("[Main][DRY-RUN] Skipping submitter (no live publish in this run).")
+    elif args.auto_submit:
         if not published_path.exists():
             _log("[Main] published_clips.json nahi mila — skipping submitter.")
         else:

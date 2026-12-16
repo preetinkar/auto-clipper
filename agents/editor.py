@@ -116,13 +116,86 @@ def _compute_9x16_box(width: int, height: int) -> tuple[int, int, int]:
     return crop_w, crop_h, y1
 
 
+def _build_video_filter(
+    directives: dict | None = None,
+    ass_filter: str = "",
+) -> tuple[str, bool]:
+    """Returns (filter_string, use_filter_complex) based on EditDirectives."""
+    d = directives or {}
+    layout_mode = str(d.get("layout_mode", "single_center"))
+    is_vertical = bool(d.get("is_already_vertical", False))
+    sub_suffix = f",{ass_filter}" if ass_filter else ""
+
+    if is_vertical:
+        return f"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black{sub_suffix}", False
+
+    if layout_mode == "split_screen_2person":
+        top_x = max(0.10, min(0.90, float(d.get("top_x_pct", 0.50))))
+        bot_x = max(0.10, min(0.90, float(d.get("bottom_x_pct", 0.20))))
+        cw = max(0.30, min(0.60, float(d.get("crop_width_pct", 0.45))))
+
+        # Safe horizontal crop around speaker/interviewer + slight upper-center bias (0.35) so heads never chop
+        top_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{top_x:.3f}-ow/2))':y=0"
+        bot_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{bot_x:.3f}-ow/2))':y=0"
+
+        fc = (
+            "[0:v]split=2[l][r];"
+            f"[l]{top_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.35[top];"
+            f"[r]{bot_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.35[bot];"
+            f"[top][bot]vstack=inputs=2{sub_suffix}[vout]"
+        )
+        return fc, True
+
+    if layout_mode == "full_frame_blur_bg":
+        fc = (
+            "[0:v]split=2[bg][fg];"
+            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bgb];"
+            "[fg]scale=1080:-2[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2{sub_suffix}[vout]"
+        )
+        return fc, True
+
+    return f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920{sub_suffix}", False
+
+
 def _render_vertical_clip(
     raw_clip_name: str,
     ass_name: str | None,
     out_name: str,
     ws: Path,
+    add_captions: bool = True,
+    layout_mode: str = "single_center",
+    is_vertical: bool = False,
+    left_on_top: bool = True,
+    top_x_pct: float = 0.50,
+    bottom_x_pct: float = 0.20,
+    crop_width_pct: float = 0.45,
 ) -> None:
     """OpenCV face-tracking 9:16 crop + FFmpeg audio/subtitle muxing."""
+    # Directive-aware direct render for vertical / split-screen / blur-bg layouts
+    if is_vertical or layout_mode in ("split_screen_2person", "full_frame_blur_bg"):
+        ass_filter = f"ass={ass_name}" if (add_captions and ass_name) else ""
+        directives = {
+            "layout_mode": layout_mode,
+            "is_already_vertical": is_vertical,
+            "top_x_pct": top_x_pct,
+            "bottom_x_pct": bottom_x_pct,
+            "crop_width_pct": crop_width_pct,
+        }
+        vf_str, use_fc = _build_video_filter(directives, ass_filter)
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_clip_name]
+        if use_fc:
+            cmd += ["-filter_complex", vf_str, "-map", "[vout]", "-map", "0:a?"]
+        else:
+            cmd += ["-vf", vf_str]
+        cmd += [
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", "-shortest", out_name,
+        ]
+        subprocess.run(cmd, check=True, cwd=str(ws))
+        return
+
     raw_full_path = ws / raw_clip_name
     cap = cv2.VideoCapture(str(raw_full_path))
     if not cap.isOpened():
@@ -138,7 +211,10 @@ def _render_vertical_clip(
     )
     has_face_detector = not face_cascade.empty() and crop_w < width
 
-    vf_chain = f"scale=1080:1920:flags=lanczos,ass={ass_name}" if ass_name else "scale=1080:1920:flags=lanczos"
+    if add_captions and ass_name:
+        vf_chain = f"scale=1080:1920:flags=lanczos,ass={ass_name}"
+    else:
+        vf_chain = "scale=1080:1920:flags=lanczos"
 
     ffmpeg_cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
@@ -209,6 +285,7 @@ def run_editor(
     analyst_output: dict,
     workspace: str | Path = "work",
     watermark_text: str | None = None,
+    edit_directives: dict | None = None,
 ) -> list[dict]:
     """Analyst ke plan se saare 9:16 Shorts render karke unki details return karta hai."""
     if not shutil.which("ffmpeg"):
@@ -225,6 +302,15 @@ def run_editor(
     overlay_note = str(analyst_output.get("required_overlay") or "None").strip()
     if overlay_note.lower() not in {"", "none", "n/a"} and not watermark_text:
         print(f"[Editor] Reminder — Campaign overlay/watermark rule: {overlay_note}")
+
+    directives = edit_directives or {}
+    add_captions = bool(directives.get("add_captions", True))
+    layout_mode = str(directives.get("layout_mode", "single_center"))
+    is_vertical = bool(directives.get("is_already_vertical", False))
+    left_on_top = bool(directives.get("split_left_on_top", True))
+    top_x_pct = float(directives.get("top_x_pct", 0.50))
+    bottom_x_pct = float(directives.get("bottom_x_pct", 0.20))
+    crop_width_pct = float(directives.get("crop_width_pct", 0.45))
 
     final_outputs: list[dict] = []
 
@@ -263,9 +349,22 @@ def run_editor(
         has_ass = generate_ass_subtitles(words, start, end, ass_path, watermark_text=watermark_text)
 
         # Step 3: 9:16 face-tracking crop + optional subtitle burn
-        label = "with captions" if has_ass else "(visual-only, no captions)"
+        burn_ass = has_ass and (add_captions or bool(watermark_text))
+        label = "with captions" if burn_ass else "(visual-only, no captions)"
         print(f"[Editor] Rendering 9:16 vertical Short {label}...")
-        _render_vertical_clip(raw_clip_name, ass_name if has_ass else None, final_name, ws)
+        _render_vertical_clip(
+            raw_clip_name,
+            ass_name if burn_ass else None,
+            final_name,
+            ws,
+            add_captions=add_captions,
+            layout_mode=layout_mode,
+            is_vertical=is_vertical,
+            left_on_top=left_on_top,
+            top_x_pct=top_x_pct,
+            bottom_x_pct=bottom_x_pct,
+            crop_width_pct=crop_width_pct,
+        )
 
         final_outputs.append(
             {

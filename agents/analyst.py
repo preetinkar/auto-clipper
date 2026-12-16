@@ -411,15 +411,11 @@ def _resolve_platforms_text(campaign_brief: dict, target_platforms: list[str] | 
 
 
 def run_analyst(
-    source_url: str = "",
-    campaign_brief: dict = None,
+    source_url: str,
+    campaign_brief: dict,
     workspace: str | Path = "work",
     model_name: str = "gemini-3.8-flash",
     target_platforms: list[str] | None = None,
-    source: str | None = None,
-    video_source: str | None = None,
-    video_path: str | None = None,
-    url: str | None = None,
 ) -> dict:
     """Source prepare -> ffprobe -> Whisper (ya Visual Fallback) -> Gemini viral clip plan."""
     if not shutil.which("ffmpeg"):
@@ -428,17 +424,11 @@ def run_analyst(
     ws = Path(workspace)
     ws.mkdir(parents=True, exist_ok=True)
 
-    raw_name = (campaign_brief or {}).get("campaign_name") or "campaign"
+    raw_name = campaign_brief.get("campaign_name") or "campaign"
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", raw_name).strip("_").lower()[:24] or "campaign"
 
-    resolved_source = source or video_source or video_path or url or source_url or ""
-    local_candidate = Path(str(resolved_source or ""))
-    if local_candidate.is_file() and local_candidate.exists():
-        resolved_source = str(local_candidate.resolve())
-        print(f"[Analyst] Using local source file (skipping yt-dlp): {local_candidate.name}", flush=True)
-
     # 1. Source video ready karo + ffprobe validation
-    video_path = _prepare_source(resolved_source, ws, slug)
+    video_path = _prepare_source(source_url, ws, slug)
     duration, width, height, has_audio = _probe_media(video_path)
     print(f"[Analyst] Probed video: {duration:.1f}s ({width}x{height}) | Audio: {has_audio}")
 
@@ -583,15 +573,6 @@ Instructions:
         if end - start >= 5.0:
             valid_clips.append({**c, "start": round(start, 2), "end": round(end, 2)})
 
-    if duration <= 65.0 and valid_clips:
-        # Pre-cut short source: tukdon mein mat kato, 1 complete cohesive clip rakho
-        first = valid_clips[0]
-        first["start"] = 0.0
-        first["end"] = round(duration, 2)
-        valid_clips = [first]
-    else:
-        valid_clips = [c for c in valid_clips if (float(c["end"]) - float(c["start"])) >= 12.0]
-
     parsed_plan["clips"] = valid_clips
     plan_path = ws / f"{slug}_plan.json"
     plan_path.write_text(json.dumps(parsed_plan, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -601,7 +582,7 @@ Instructions:
     if source_url:
         meta["source_url"] = source_url
     meta["analyst_engine"] = engine_used
-    meta.setdefault("spoken_language", "en")
+    meta["spoken_language"] = locals().get("detected_language") or meta.get("spoken_language", "en")
     meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"[Analyst] Done ({analysis_mode})! {len(valid_clips)} clip(s) planned -> {plan_path}")
