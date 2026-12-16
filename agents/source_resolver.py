@@ -253,12 +253,14 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
 
     # Priority 3: YouTube search fallback + LLM picker
     if not chosen_url:
-        creator = (brief.get("creator_name") or brief.get("campaign_name") or "").strip()
-        query = f"ytsearch6:{creator} interview OR podcast"
+        raw_name = (brief.get("campaign_name") or brief.get("creator_name") or "").strip()
+        clean_name = re.sub(r"\b(clipping|clips|campaign|launch|release)\b", "", raw_name, flags=re.I)
+        clean_name = " ".join(clean_name.split()) or raw_name
+        query = f"ytsearch6:{clean_name}"
         _log(f"[SourceResolver] Searching YouTube -> {query}")
         search_candidates = _extract_yt_candidates(query, max_items=6)
         if not search_candidates:
-            raise RuntimeError(f"Source video nahi mili for '{creator}'.")
+            raise RuntimeError(f"Source video nahi mili for '{clean_name}'.")
         picked = _pick_best_candidate_via_llm(brief, search_candidates)
         chosen_url = picked["url"]
         chosen_title = picked["title"]
