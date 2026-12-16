@@ -346,7 +346,7 @@ def run_editor(
         )
 
         # Step 2: Word-level animated .ass captions (agar speech ya watermark ho)
-        has_ass = generate_ass_subtitles(words, start, end, ass_path, watermark_text=watermark_text)
+        has_ass = generate_ass_subtitles(words if add_captions else [], start, end, ass_path, watermark_text=watermark_text)
 
         # Step 3: 9:16 face-tracking crop + optional subtitle burn
         burn_ass = has_ass and (add_captions or bool(watermark_text))
