@@ -119,6 +119,50 @@ def _compute_9x16_box(width: int, height: int) -> tuple[int, int, int]:
     return crop_w, crop_h, y1
 
 
+def _build_split_panel(
+    in_label: str,
+    out_label: str,
+    x_pct: float,
+    y_pct: float,
+    cw: float,
+    min_h_pct: float = 0.68,
+) -> str:
+    """1080x960 panel banata hai. Narrow 3-box cams par soft same-box blur fill use karta hai taaki face na kate."""
+    x_pct = max(0.10, min(0.90, x_pct))
+    y_pct = max(0.25, min(0.65, y_pct))
+    cw = max(0.26, min(0.60, cw))
+
+    # 16:9 frame mein 1080x960 (1.125 aspect) ka natural vertical fraction ≈ cw * 1.58
+    natural_h_pct = cw * 1.5802
+    if natural_h_pct >= min_h_pct:
+        ch = min(0.92, natural_h_pct)
+        crop_expr = (
+            f"crop=w='iw*{cw:.3f}':h='ih*{ch:.3f}':"
+            f"x='max(0,min(iw-ow,iw*{x_pct:.3f}-ow/2))':"
+            f"y='max(0,min(ih-oh,ih*{y_pct:.3f}-oh/2))'"
+        )
+        return (
+            f"[{in_label}]{crop_expr},"
+            f"scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[{out_label}]"
+        )
+
+    # Narrow 3-box cam (e.g. cw=0.32): full head+chin height preserve karo, side gaps soft blur se fill karo
+    ch = min(0.80, max(min_h_pct, natural_h_pct))
+    crop_expr = (
+        f"crop=w='iw*{cw:.3f}':h='ih*{ch:.3f}':"
+        f"x='max(0,min(iw-ow,iw*{x_pct:.3f}-ow/2))':"
+        f"y='max(0,min(ih-oh,ih*{y_pct:.3f}-oh/2))'"
+    )
+    bg, fg = f"{out_label}_bg", f"{out_label}_fg"
+    bg2, fg2 = f"{out_label}_bg2", f"{out_label}_fg2"
+    return (
+        f"[{in_label}]{crop_expr},split=2[{bg}][{fg}];"
+        f"[{bg}]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,boxblur=18:4,setsar=1[{bg2}];"
+        f"[{fg}]scale=1080:960:force_original_aspect_ratio=decrease,setsar=1[{fg2}];"
+        f"[{bg2}][{fg2}]overlay=(W-w)/2:(H-h)/2[{out_label}]"
+    )
+
+
 def _build_video_filter(
     directives: dict | None = None,
     ass_filter: str = "",
@@ -130,35 +174,35 @@ def _build_video_filter(
     sub_suffix = f",{ass_filter}" if ass_filter else ""
 
     if is_vertical:
-        return f"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black{sub_suffix}", False
+        return (
+            f"scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1{sub_suffix}",
+            False,
+        )
 
     if layout_mode == "split_screen_2person":
-        top_x = max(0.10, min(0.90, float(d.get("top_x_pct", 0.50))))
-        bot_x = max(0.10, min(0.90, float(d.get("bottom_x_pct", 0.17))))
-        cw = max(0.28, min(0.60, float(d.get("crop_width_pct", 0.34))))
+        top_x = float(d.get("top_x_pct", 0.50))
+        bot_x = float(d.get("bottom_x_pct", 0.17))
+        top_y = float(d.get("top_y_pct", 0.45))
+        bot_y = float(d.get("bottom_y_pct", 0.45))
+        cw = float(d.get("crop_width_pct", 0.34))
+        min_h = float(d.get("min_h_pct", 0.68))
 
-        top_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{top_x:.3f}-ow/2))':y=0"
-        bot_crop = f"crop=w='iw*{cw:.3f}':h='ih':x='max(0,min(iw-ow,iw*{bot_x:.3f}-ow/2))':y=0"
-
-        # *0.15 bias -> 1080p mein y≈65..715 dikhega: heads centered, bottom sponsor ticker 100% cropped out
-        fc = (
-            "[0:v]split=2[l][r];"
-            f"[l]{top_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.15,setsar=1[top];"
-            f"[r]{bot_crop},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)*0.15,setsar=1[bot];"
-            f"[top][bot]vstack=inputs=2{sub_suffix}[vout]"
-        )
+        top_chain = _build_split_panel("l", "top", top_x, top_y, cw, min_h_pct=min_h)
+        bot_chain = _build_split_panel("r", "bot", bot_x, bot_y, cw, min_h_pct=min_h)
+        fc = f"[0:v]split=2[l][r];{top_chain};{bot_chain};[top][bot]vstack=inputs=2{sub_suffix}[vout]"
         return fc, True
 
     if layout_mode == "full_frame_blur_bg":
         fc = (
             "[0:v]split=2[bg][fg];"
-            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bgb];"
-            "[fg]scale=1080:-2[fgs];"
+            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5,setsar=1[bgb];"
+            "[fg]scale=1080:-2,setsar=1[fgs];"
             f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2{sub_suffix}[vout]"
         )
         return fc, True
 
-    return f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920{sub_suffix}", False
+    return f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1{sub_suffix}", False
 
 
 def _render_vertical_clip(
@@ -172,7 +216,10 @@ def _render_vertical_clip(
     left_on_top: bool = True,
     top_x_pct: float = 0.50,
     bottom_x_pct: float = 0.20,
+    top_y_pct: float = 0.45,
+    bottom_y_pct: float = 0.45,
     crop_width_pct: float = 0.45,
+    min_h_pct: float = 0.68,
 ) -> None:
     """OpenCV face-tracking 9:16 crop + FFmpeg audio/subtitle muxing."""
     # Directive-aware direct render for vertical / split-screen / blur-bg layouts
@@ -183,7 +230,10 @@ def _render_vertical_clip(
             "is_already_vertical": is_vertical,
             "top_x_pct": top_x_pct,
             "bottom_x_pct": bottom_x_pct,
+            "top_y_pct": top_y_pct,
+            "bottom_y_pct": bottom_y_pct,
             "crop_width_pct": crop_width_pct,
+            "min_h_pct": min_h_pct,
         }
         vf_str, use_fc = _build_video_filter(directives, ass_filter)
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_clip_name]
@@ -313,7 +363,10 @@ def run_editor(
     left_on_top = bool(directives.get("split_left_on_top", True))
     top_x_pct = float(directives.get("top_x_pct", 0.50))
     bottom_x_pct = float(directives.get("bottom_x_pct", 0.20))
+    top_y_pct = float(directives.get("top_y_pct", 0.45))
+    bottom_y_pct = float(directives.get("bottom_y_pct", 0.45))
     crop_width_pct = float(directives.get("crop_width_pct", 0.45))
+    min_h_pct = float(directives.get("min_h_pct", 0.68))
     caption_position = str(directives.get("caption_position", "bottom"))
     raw_cap_pos = str(directives.get("existing_captions_position", "bottom"))
     avoid_list = " ".join(directives.get("avoid_on_screen") or []).lower()
@@ -375,7 +428,10 @@ def run_editor(
             left_on_top=left_on_top,
             top_x_pct=top_x_pct,
             bottom_x_pct=bottom_x_pct,
+            top_y_pct=top_y_pct,
+            bottom_y_pct=bottom_y_pct,
             crop_width_pct=crop_width_pct,
+            min_h_pct=min_h_pct,
         )
 
         final_outputs.append(

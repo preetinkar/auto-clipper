@@ -59,6 +59,18 @@ class EditDirectives(BaseModel):
         le=0.60,
         description="Width fraction of the landscape frame to crop per person (~0.50 for 2 people side-by-side, ~0.38-0.42 for 3 people side-by-side).",
     )
+    top_y_pct: float = Field(
+        default=0.45,
+        ge=0.25,
+        le=0.65,
+        description="Vertical center (0.0=top, 0.5=middle, 1.0=bottom) of the TOP speaker's head+face (typically 0.42-0.48, stay above any bottom ticker).",
+    )
+    bottom_y_pct: float = Field(
+        default=0.45,
+        ge=0.25,
+        le=0.65,
+        description="Vertical center (0.0=top, 0.5=middle, 1.0=bottom) of the BOTTOM speaker's head+face (typically 0.42-0.48).",
+    )
     existing_captions_position: Literal["none", "bottom", "center", "top"] = Field(
         default="none",
         description="Where the existing burned-in captions sit in the raw frame ('bottom', 'center', 'top', or 'none').",
@@ -206,6 +218,7 @@ DECISION RULES (BE STRICT AND ACCURATE):
        - For a 3-box horizontal layout, set `crop_width_pct` to `0.32` (tight inside one box so adjacent camera borders do not bleed in).
        - For a 2-person wide shot, set `crop_width_pct` to `0.48`.
      * Set `top_x_pct` to the horizontal position (0.0-1.0) of the main guest/speaker, `bottom_x_pct` to the interviewer/co-host, and `crop_width_pct` to ~0.50 (if 2 people) or ~0.40 (if 3 people).
+     * Set `top_y_pct` and `bottom_y_pct` to the vertical center (0.0-1.0) of each speaker's head+face (typically 0.42-0.48), staying above any bottom ticker.
      * Choose `"single_center"` ONLY when the raw frames show a single centered person per shot.
      * Choose `"full_frame_blur_bg"` if on-screen UI/text across the full width must remain readable.
 3. Return strict JSON matching EditDirectives.

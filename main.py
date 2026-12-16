@@ -388,57 +388,123 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         if not source_paths:
             source_paths = [str(source_info.get("source_url") or "")]
 
-        rendered_clips: list[Path] = []
-        combined_plan_clips: list[dict] = []
-        last_directives: dict = {}
         campaign_slug = re.sub(r"[^a-z0-9]+", "_", brief.get("campaign_name", "clip").lower()).strip("_")[:24]
 
-        for src_idx, src_path in enumerate(source_paths, start=1):
-            if len(rendered_clips) >= target_clips:
-                break
+        from agents.visual_director import analyze_visual_directives
 
-            # Har pre-cut file ke liye alag sub-workdir taaki plan/words overwrite na hon
-            src_work_dir = (work_dir / f"src_{src_idx}") if len(source_paths) > 1 else work_dir
-            src_work_dir.mkdir(parents=True, exist_ok=True)
+        # Har source ka analyst result + directives store karo taaki heal re-render bina re-analysis ke ho sake
+        source_runs: list[dict] = []
 
-            step_source = {
-                **source_info,
-                "video_path": src_path if Path(src_path).exists() else "",
-                "source_url": source_info.get("source_url", "") or src_path,
-            }
-            _log(f"[Main] Processing source {src_idx}/{len(source_paths)} -> {Path(src_path).name}")
-
-            from agents.visual_director import analyze_visual_directives
-
-            edit_directives = {}
-            if Path(src_path).exists():
-                edit_directives = analyze_visual_directives(brief, src_path, src_work_dir)
-            last_directives = edit_directives or {}
-
-            analyst_res = _run_analyst_stage(brief, step_source, src_work_dir)
-            new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir, edit_directives=edit_directives)
-
-            # Plan metadata collect karo
-            plan_clips: list[dict] = []
-            plan_path = Path(analyst_res.get("plan_path", "")) if isinstance(analyst_res, dict) else Path("")
-            if plan_path.exists():
-                plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-                plan_clips = plan_data.get("clips", []) if isinstance(plan_data, dict) else plan_data
-
-            # Non-colliding sequential naam dekar output/<cid>/ mein rakho
-            for idx_in_src, clip_path in enumerate(new_clips):
+        def _first_pass() -> tuple[list[Path], list[dict], dict]:
+            rendered_clips: list[Path] = []
+            combined_plan_clips: list[dict] = []
+            last_directives: dict = {}
+            for src_idx, src_path in enumerate(source_paths, start=1):
                 if len(rendered_clips) >= target_clips:
-                    clip_path.unlink(missing_ok=True)
-                    continue
-                clip_num = len(rendered_clips) + 1
-                final_path = out_dir / f"{campaign_slug}_short{clip_num}.mp4"
-                if clip_path.resolve() != final_path.resolve():
-                    shutil.move(str(clip_path), str(final_path))
-                rendered_clips.append(final_path)
+                    break
 
-                meta = dict(plan_clips[idx_in_src]) if idx_in_src < len(plan_clips) else {}
-                meta["file"] = str(final_path)
-                combined_plan_clips.append(meta)
+                src_work_dir = (work_dir / f"src_{src_idx}") if len(source_paths) > 1 else work_dir
+                src_work_dir.mkdir(parents=True, exist_ok=True)
+
+                step_source = {
+                    **source_info,
+                    "video_path": src_path if Path(src_path).exists() else "",
+                    "source_url": source_info.get("source_url", "") or src_path,
+                }
+                _log(f"[Main] Processing source {src_idx}/{len(source_paths)} -> {Path(src_path).name}")
+
+                edit_directives = {}
+                if Path(src_path).exists():
+                    edit_directives = analyze_visual_directives(brief, src_path, src_work_dir)
+                last_directives = edit_directives or {}
+
+                analyst_res = _run_analyst_stage(brief, step_source, src_work_dir)
+                new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir, edit_directives=edit_directives)
+
+                plan_clips: list[dict] = []
+                plan_path = Path(analyst_res.get("plan_path", "")) if isinstance(analyst_res, dict) else Path("")
+                if plan_path.exists():
+                    try:
+                        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+                        plan_clips = plan_data.get("clips", []) if isinstance(plan_data, dict) else plan_data
+                    except Exception:
+                        plan_clips = []
+
+                for idx_in_src, clip_path in enumerate(new_clips):
+                    if len(rendered_clips) >= target_clips:
+                        clip_path.unlink(missing_ok=True)
+                        continue
+                    clip_num = len(rendered_clips) + 1
+                    final_path = out_dir / f"{campaign_slug}_short{clip_num}.mp4"
+                    if clip_path.resolve() != final_path.resolve():
+                        if final_path.exists():
+                            final_path.unlink()
+                        shutil.move(str(clip_path), str(final_path))
+                    rendered_clips.append(final_path)
+
+                    meta = dict(plan_clips[idx_in_src]) if idx_in_src < len(plan_clips) else {}
+                    meta["file"] = str(final_path)
+                    combined_plan_clips.append(meta)
+
+                source_runs.append(
+                    {
+                        "src_idx": src_idx,
+                        "src_work_dir": src_work_dir,
+                        "analyst_res": analyst_res,
+                        "base_directives": edit_directives or {},
+                    }
+                )
+
+            return rendered_clips, combined_plan_clips, last_directives
+
+        def _rerender(overrides: dict | None) -> tuple[list[Path], list[dict], dict]:
+            rendered_clips: list[Path] = []
+            combined_plan_clips: list[dict] = []
+            last_directives: dict = {}
+            for run in source_runs:
+                if len(rendered_clips) >= target_clips:
+                    break
+                src_work_dir = run["src_work_dir"]
+                src_work_dir.mkdir(parents=True, exist_ok=True)
+                # stale stage files saaf karo
+                stage_dir = src_work_dir / "rendered"
+                if stage_dir.exists():
+                    for old in stage_dir.glob("*.mp4"):
+                        old.unlink(missing_ok=True)
+
+                healed = {**(run.get("base_directives") or {}), **(overrides or {})}
+                last_directives = healed
+                analyst_res = run["analyst_res"]
+                new_clips = _run_editor_stage(editor_mod, analyst_res, brief, out_dir, src_work_dir, edit_directives=healed)
+
+                plan_clips: list[dict] = []
+                plan_path = Path(analyst_res.get("plan_path", "")) if isinstance(analyst_res, dict) else Path("")
+                if plan_path.exists():
+                    try:
+                        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+                        plan_clips = plan_data.get("clips", []) if isinstance(plan_data, dict) else plan_data
+                    except Exception:
+                        plan_clips = []
+
+                for idx_in_src, clip_path in enumerate(new_clips):
+                    if len(rendered_clips) >= target_clips:
+                        clip_path.unlink(missing_ok=True)
+                        continue
+                    clip_num = len(rendered_clips) + 1
+                    final_path = out_dir / f"{campaign_slug}_short{clip_num}.mp4"
+                    if clip_path.resolve() != final_path.resolve():
+                        if final_path.exists():
+                            final_path.unlink()
+                        shutil.move(str(clip_path), str(final_path))
+                    rendered_clips.append(final_path)
+
+                    meta = dict(plan_clips[idx_in_src]) if idx_in_src < len(plan_clips) else {}
+                    meta["file"] = str(final_path)
+                    combined_plan_clips.append(meta)
+
+            return rendered_clips, combined_plan_clips, last_directives
+
+        rendered_clips, combined_plan_clips, last_directives = _first_pass()
 
         # Stale published_clips.json delete karo taaki purane URLs submit na hon
         stale_pub = out_dir / "published_clips.json"
@@ -448,15 +514,41 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         # Visual QA gate: galat rendered clips publish/submit se pehle block karo
         from agents.visual_director import verify_rendered_clip
 
-        qa_passed_clips: list[Path] = []
-        qa_passed_plan: list[dict] = []
-        for clip_path, meta in zip(rendered_clips, combined_plan_clips):
-            qa = verify_rendered_clip(brief, last_directives, clip_path, work_dir)
-            if qa.get("passed"):
-                qa_passed_clips.append(clip_path)
-                qa_passed_plan.append(meta)
-            else:
-                _log(f"[Main][QA-REJECT] Blocking {clip_path.name} from publish/submit -> {qa.get('issues')}")
+        def _run_qa(clips, plan, directives) -> tuple[list[Path], list[dict], list[dict]]:
+            qa_passed_clips: list[Path] = []
+            qa_passed_plan: list[dict] = []
+            qa_reports: list[dict] = []
+            for clip_path, meta in zip(clips, plan):
+                qa = verify_rendered_clip(brief, directives, clip_path, work_dir)
+                qa_reports.append(qa)
+                if qa.get("passed"):
+                    qa_passed_clips.append(clip_path)
+                    qa_passed_plan.append(meta)
+                else:
+                    _log(f"[Main][QA-REJECT] Blocking {clip_path.name} from publish/submit -> {qa.get('issues')}")
+            return qa_passed_clips, qa_passed_plan, qa_reports
+
+        qa_passed_clips, qa_passed_plan, qa_reports = _run_qa(rendered_clips, combined_plan_clips, last_directives)
+
+        bad_captions = any(r.get("has_double_captions") for r in qa_reports)
+        bad_framing = any(r.get("faces_properly_framed") is False for r in qa_reports)
+
+        if not qa_passed_clips and (bad_captions or bad_framing):
+            healed_directives = dict(last_directives)
+            if bad_captions and last_directives.get("add_captions", True):
+                _log("[Main][QA-HEAL] Double captions detected -> disabling extra captions...")
+                healed_directives["add_captions"] = False
+                healed_directives["force_no_captions"] = True
+            if bad_framing:
+                _log("[Main][QA-HEAL] Face crop issue detected -> zooming out vertical panel (min_h_pct=0.76)...")
+                healed_directives["min_h_pct"] = 0.76
+                healed_directives["top_y_pct"] = 0.44
+                healed_directives["bottom_y_pct"] = 0.44
+            _log("[Main][QA-HEAL] Re-rendering with healed directives...")
+            for p in list(out_dir.glob(f"{campaign_slug}_short*.mp4")):
+                p.unlink(missing_ok=True)
+            rendered_clips, combined_plan_clips, last_directives = _rerender(healed_directives)
+            qa_passed_clips, qa_passed_plan, qa_reports = _run_qa(rendered_clips, combined_plan_clips, last_directives)
 
         if not qa_passed_clips:
             raise RuntimeError("Saare rendered clips Visual QA mein fail ho gaye — publish/submit aborted.")
