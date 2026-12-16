@@ -33,6 +33,12 @@ GUIDELINE_DOMAINS = (
 )
 
 
+MAX_BUDGET_PCT_SPENT = float(os.getenv("SCOUT_MAX_PCT_SPENT", "80"))
+MIN_REMAINING_BUDGET_USD = float(os.getenv("SCOUT_MIN_REMAINING_USD", "300"))
+MAX_MIN_VIEWS_REQUIRED = int(os.getenv("SCOUT_MAX_MIN_VIEWS", "25000"))
+MIN_POOL_SLOTS = int(os.getenv("SCOUT_MIN_POOL_SLOTS", "20"))
+
+
 class CampaignBrief(BaseModel):
     campaign_name: str
     campaign_url: str
@@ -41,14 +47,25 @@ class CampaignBrief(BaseModel):
     audience_geo: Literal["Worldwide", "US/UK/EU Only", "India Only", "Other Non-English"] = "Worldwide"
     audience_geo_notes: str = "Unspecified"
     content_language: str = "en"
+    # --- Budget & Payout Viability Fields ---
+    total_budget_usd: float = 0.0
+    paid_out_usd: float = 0.0
+    remaining_budget_usd: float = 0.0
+    budget_pct_spent: float = -1.0   # -1 = page par mention nahi hai
+    rpm_usd: float = 0.0             # payout per 1,000 views in USD
+    min_views_required: int = 0      # minimum views to qualify for payout
+    days_remaining: int = -1         # -1 = ongoing until budget runs out
+    # --- Rules & Sources ---
     required_hashtags: list[str] = Field(default_factory=list)
     content_rules: list[str] = Field(default_factory=list)
     forbidden_rules: list[str] = Field(default_factory=list)
     external_guideline_links: list[str] = Field(default_factory=list)
     drive_asset_links: list[str] = Field(default_factory=list)
     source_links: list[str] = Field(default_factory=list)
-    # Scout ke post-processing mein auto-fill hota hai:
+    # --- Scout Computed Fields ---
     recommended_platforms: list[str] = Field(default_factory=list)
+    viability_score: int = 0
+    viability_notes: str = ""
     skip_reason: str = ""
 
 
@@ -113,6 +130,116 @@ def _apply_platform_routing(brief: CampaignBrief) -> CampaignBrief:
             f"Platform mismatch: geo='{brief.audience_geo}' needs {ideal}, "
             f"but campaign accepts {brief.accepted_platforms}"
         )
+    return brief
+
+
+def _apply_viability_score(brief: CampaignBrief) -> CampaignBrief:
+    """Budget drain risk, min-views achievability aur RPM ke basis par filter & 0-100 score deta hai."""
+    if brief.skip_reason:
+        return brief
+
+    # 1. Missing budget math derive karo
+    if brief.total_budget_usd > 0:
+        if brief.paid_out_usd > 0 and brief.remaining_budget_usd <= 0:
+            brief.remaining_budget_usd = round(max(0.0, brief.total_budget_usd - brief.paid_out_usd), 2)
+        if brief.budget_pct_spent < 0 and brief.paid_out_usd >= 0 and brief.remaining_budget_usd > 0:
+            brief.budget_pct_spent = round(
+                ((brief.total_budget_usd - brief.remaining_budget_usd) / brief.total_budget_usd) * 100.0, 1
+            )
+        elif brief.budget_pct_spent >= 0 and brief.remaining_budget_usd <= 0:
+            brief.remaining_budget_usd = round(brief.total_budget_usd * max(0.0, 1.0 - brief.budget_pct_spent / 100.0), 2)
+
+    # 2. Hard Reject Gates (high risk of budget draining before payout)
+    if brief.budget_pct_spent >= MAX_BUDGET_PCT_SPENT:
+        brief.skip_reason = f"Budget almost finished ({brief.budget_pct_spent:.1f}% spent)"
+        return brief
+
+    if 0 < brief.remaining_budget_usd < MIN_REMAINING_BUDGET_USD:
+        brief.skip_reason = f"Remaining budget too low (${brief.remaining_budget_usd:,.0f})"
+        return brief
+
+    if brief.min_views_required > MAX_MIN_VIEWS_REQUIRED:
+        brief.skip_reason = f"Min views threshold too high ({brief.min_views_required:,} > {MAX_MIN_VIEWS_REQUIRED:,})"
+        return brief
+
+    if 0 <= brief.days_remaining < 3:
+        brief.skip_reason = f"Deadline too close ({brief.days_remaining} day(s) left)"
+        return brief
+
+    pool_slots: float | None = None
+    if brief.remaining_budget_usd > 0 and brief.rpm_usd > 0 and brief.min_views_required > 0:
+        views_left_in_pool = (brief.remaining_budget_usd / brief.rpm_usd) * 1000.0
+        pool_slots = views_left_in_pool / brief.min_views_required
+        if pool_slots < MIN_POOL_SLOTS:
+            brief.skip_reason = (
+                f"Pool too tight: only ~{pool_slots:.0f} min-payout slots left "
+                f"(${brief.remaining_budget_usd:,.0f} @ ${brief.rpm_usd}/1k)"
+            )
+            return brief
+
+    # 3. Viability Score (0-100)
+    notes: list[str] = []
+
+    # A. Budget Runway (35 pts)
+    if brief.budget_pct_spent >= 0:
+        pct_left = max(0.0, 100.0 - brief.budget_pct_spent)
+        runway_pts = int(round((pct_left / 100.0) * 25))
+    else:
+        runway_pts = 15  # unknown progress bar -> neutral
+    if brief.remaining_budget_usd >= 15_000:
+        runway_pts += 10
+    elif brief.remaining_budget_usd >= 5_000:
+        runway_pts += 8
+    elif brief.remaining_budget_usd >= 1_500:
+        runway_pts += 5
+    elif brief.remaining_budget_usd > 0:
+        runway_pts += 2
+    else:
+        runway_pts += 4  # unknown exact dollars
+    notes.append(
+        f"runway={runway_pts}/35"
+        + (f" (${brief.remaining_budget_usd:,.0f} left)" if brief.remaining_budget_usd > 0 else "")
+    )
+
+    # B. Min-Views Achievability (35 pts)
+    mv = brief.min_views_required
+    if mv <= 1_000:
+        view_pts = 35
+    elif mv <= 5_000:
+        view_pts = 28
+    elif mv <= 10_000:
+        view_pts = 20
+    else:
+        view_pts = 10
+    notes.append(f"min_views={mv:,} ({view_pts}/35)")
+
+    # C. RPM Quality (15 pts)
+    rpm = brief.rpm_usd
+    if rpm >= 3.0:
+        rpm_pts = 15
+    elif rpm >= 1.5:
+        rpm_pts = 12
+    elif rpm >= 0.5:
+        rpm_pts = 8
+    elif rpm > 0:
+        rpm_pts = 4
+    else:
+        rpm_pts = 7
+    notes.append(f"rpm=${rpm:.2f}/1k ({rpm_pts}/15)")
+
+    # D. Source & Platform Readiness (15 pts)
+    has_direct_source = any(
+        ("youtube.com" in u.lower() or "youtu.be" in u.lower() or "drive.google.com" in u.lower())
+        for u in (brief.source_links + brief.drive_asset_links)
+    )
+    exec_pts = (10 if has_direct_source else 3) + (5 if len(brief.recommended_platforms) >= 2 else 2)
+    notes.append(f"exec={exec_pts}/15")
+
+    if pool_slots is not None:
+        notes.append(f"~{pool_slots:,.0f} slots")
+
+    brief.viability_score = min(100, runway_pts + view_pts + rpm_pts + exec_pts)
+    brief.viability_notes = " | ".join(notes)
     return brief
 
 
@@ -294,6 +421,13 @@ Classification rules:
 5. `drive_asset_links`: Any Google Drive folders/files containing raw footage, clips, or logos.
 6. `external_guideline_links`: Google Docs/Sheets/Notion/Drive links with campaign rules.
 7. `source_links`: Any YouTube channels, playlists, or source video URLs found on the page or inside the guidelines.
+8. `total_budget_usd`, `paid_out_usd`, `remaining_budget_usd`, `budget_pct_spent`:
+   - Extract exact budget numbers from strings like "$42,500 / $100,000 paid out", "65% paid", or "$25,000 budget".
+   - If not shown on the page, leave USD values as 0 and `budget_pct_spent` as -1.
+9. `rpm_usd`: Payout per 1,000 views in USD (e.g. "$1.50 / 1K views" -> 1.5, "$300 per 1M views" -> 0.3).
+10. `min_views_required`: Minimum views needed per video/clip to qualify for payout (e.g. "10,000 views minimum" -> 10000; 0 if none stated).
+11. `days_remaining`: Days left before campaign end date if explicitly shown, else -1.
+12. `source_links`: ONLY YouTube channels/playlists/videos (NOT Instagram or TikTok profile links).
 """
 
     brief, engine = generate_structured(
@@ -306,12 +440,15 @@ Classification rules:
     brief.campaign_url = campaign_url
     brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
     brief.source_links = list(dict.fromkeys(brief.source_links + source_links))
+    # Clean source_links: only YouTube (not IG/TikTok profile URLs)
+    brief.source_links = [u for u in brief.source_links if ("youtube.com" in u.lower() or "youtu.be" in u.lower())]
     brief = _apply_platform_routing(brief)
+    brief = _apply_viability_score(brief)
 
     _log(
         f"[Scout] Parsed '{brief.campaign_name}' via {engine} | "
-        f"Geo: {brief.audience_geo} ({brief.audience_geo_notes}) | "
-        f"Lang: {brief.content_language} | Route: {brief.recommended_platforms or 'SKIP'}"
+        f"Score: {brief.viability_score}/100 ({brief.viability_notes or 'skipped'}) | "
+        f"Geo: {brief.audience_geo} | Route: {brief.recommended_platforms or 'SKIP'}"
     )
     return brief
 
@@ -321,13 +458,14 @@ def scout_campaigns(
     headless: bool = False,
     campaign_url: str = "",
     discover_url: str = DEFAULT_DISCOVER_URL,
+    scan_count: int = 6,
 ) -> list[dict]:
-    """Main entrypoint called by main.py."""
+    """Scans fresh Discover campaigns, filters dead/high-threshold ones, ranks by viability_score."""
     load_dotenv(ROOT / ".env")
     profile_dir = _resolve_profile_dir()
     _log(f"[Scout] Using logged-in profile -> {profile_dir}")
 
-    eligible: list[dict] = []
+    eligible: list[CampaignBrief] = []
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
@@ -336,23 +474,28 @@ def scout_campaigns(
         )
         page = context.pages[0] if context.pages else context.new_page()
         try:
-            urls = [campaign_url.strip()] if campaign_url else _discover_campaign_urls(page, discover_url, limit)
+            target_scan = 1 if campaign_url else max(scan_count, limit * 3)
+            urls = [campaign_url.strip()] if campaign_url else _discover_campaign_urls(page, discover_url, target_scan)
             if not urls:
                 _log("[Scout] Koi campaign URL nahi mila (confirm login via setup_login.py).")
                 return []
 
-            for url in urls:
-                if len(eligible) >= limit:
-                    break
+            for url in urls[:target_scan]:
                 brief = _inspect_campaign(context, page, url)
                 if brief.skip_reason:
                     _log(f"[Scout][SKIP] {brief.campaign_name} -> {brief.skip_reason}")
                     continue
-                eligible.append(brief.model_dump())
+                eligible.append(brief)
         finally:
             context.close()
 
-    return eligible
+    eligible.sort(key=lambda b: b.viability_score, reverse=True)
+    if eligible:
+        _log("\n[Scout] Ranked Eligible Campaigns:")
+        for rank, b in enumerate(eligible, start=1):
+            _log(f"  #{rank} [{b.viability_score}/100] {b.campaign_name} | {b.viability_notes} | Route={b.recommended_platforms}")
+
+    return [b.model_dump() for b in eligible[:limit]]
 
 
 def main() -> None:
