@@ -25,7 +25,6 @@ load_dotenv(os.path.join(ROOT, ".env"))
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_GEMINI_CHAIN = [
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
 ]
 
@@ -182,7 +181,7 @@ def generate_structured(
     *,
     temperature: float = 0.4,
     use_lite_before_groq: bool = True,
-    timeout_ms: int = 35_000,
+    timeout_ms: int = 15_000,
     system_prompt: str = "You are a precise assistant. Always output valid JSON matching the requested schema.",
 ) -> tuple[T, str]:
     """Runs active Gemini chain (skipping already-failed models) -> Groq fallback."""

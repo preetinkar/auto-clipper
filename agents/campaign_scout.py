@@ -347,12 +347,78 @@ def _already_processed_ids() -> set[str]:
     }
 
 
-def _discover_campaign_urls(page: Page, discover_url: str, limit: int) -> list[str]:
+def _parse_dollar(val: str, suffix: str = "") -> float:
+    num = float(val.replace(",", ""))
+    s = (suffix or "").lower()
+    if s == "k":
+        return num * 1_000.0
+    if s == "m":
+        return num * 1_000_000.0
+    return num
+
+
+def _quick_card_prescore(card_text: str) -> tuple[bool, float, str]:
+    """0-LLM Stage-A filter: Discover card text se dead campaigns drop aur baki pre-rank karta hai."""
+    txt = " ".join((card_text or "").split())
+    low = txt.lower()
+
+    # 1. % spent check (e.g. "88% paid", "92% used", "100%")
+    pct_match = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", txt)
+    pct_spent = float(pct_match.group(1)) if pct_match else -1.0
+    if pct_spent >= MAX_BUDGET_PCT_SPENT:
+        return False, -1.0, f"card {pct_spent:.0f}% spent"
+
+    # 2. Dollar pairs (e.g. "$12,900 / $80,000" or "$21k / $100k")
+    remaining_usd = 0.0
+    pair = re.search(
+        r"\$\s*([\d,]+(?:\.\d+)?)\s*([kKmM]?)\s*(?:/|of)\s*\$\s*([\d,]+(?:\.\d+)?)\s*([kKmM]?)",
+        txt,
+    )
+    if pair:
+        paid = _parse_dollar(pair.group(1), pair.group(2))
+        total = _parse_dollar(pair.group(3), pair.group(4))
+        if total > 0:
+            remaining_usd = max(0.0, total - paid)
+            derived_pct = (paid / total) * 100.0
+            if derived_pct >= MAX_BUDGET_PCT_SPENT:
+                return False, -1.0, f"card {derived_pct:.0f}% spent"
+            if 0 < remaining_usd < MIN_REMAINING_BUDGET_USD:
+                return False, -1.0, f"card ${remaining_usd:.0f} left"
+            if pct_spent < 0:
+                pct_spent = derived_pct
+
+    # 3. RPM check (e.g. "$2.25 / 1K", "$1.50 per 1,000")
+    rpm = 0.0
+    rpm_match = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*(?:/|per)\s*(?:1\s*k|1,?000)", low)
+    if rpm_match:
+        rpm = float(rpm_match.group(1))
+
+    # 4. Fast pre-rank score (higher = inspect first in Stage B)
+    score = 0.0
+    score += (100.0 - pct_spent) * 0.35 if pct_spent >= 0 else 15.0
+    score += min(rpm, 5.0) * 8.0
+    if remaining_usd >= 20_000:
+        score += 20.0
+    elif remaining_usd >= 5_000:
+        score += 14.0
+    elif remaining_usd >= 1_000:
+        score += 8.0
+
+    # Clipping campaigns boost, obvious UGC/app-promo slight penalty
+    if any(k in low for k in ("clipping", "clips", "podcast", "stream", "youtube")):
+        score += 6.0
+    if any(k in low for k in ("ugc", "screen record", "app demo", "product review")):
+        score -= 10.0
+
+    return True, round(score, 1), f"pre={score:.1f} rpm=${rpm:.2f} left=${remaining_usd:,.0f}"
+
+
+def _discover_campaign_urls(page: Page, discover_url: str, target_scan: int, max_scrolls: int = 20) -> list[str]:
+    """Poore Discover page ko bottom tak scroll karke saare cards pre-score karta hai aur top candidates return karta hai."""
     _log(f"[Scout] Opening Discover feed -> {discover_url}")
     page.goto(discover_url, wait_until="domcontentloaded", timeout=30000)
     page.wait_for_timeout(3500)
 
-    # Agar /c/discover redirect ho gaya ya Discover tab active nahi hai, toh nav mein "Discover" click karo
     if "discover" not in (page.url or "").lower():
         nav_discover = page.locator(
             "a:has-text('Discover'), button:has-text('Discover'), [role='tab']:has-text('Discover')"
@@ -362,32 +428,102 @@ def _discover_campaign_urls(page: Page, discover_url: str, limit: int) -> list[s
             nav_discover.click()
             page.wait_for_timeout(3500)
 
-    # Lazy-loaded cards load karne ke liye thoda scroll karo
-    for _ in range(3):
-        page.mouse.wheel(0, 1200)
-        page.wait_for_timeout(900)
+    # Full-page scroll loop (tab tak jab tak naye cards load hona band na ho jayein)
+    prev_count = 0
+    stale_rounds = 0
+    for step in range(1, max_scrolls + 1):
+        # Agar page par "Load more" / "Show more" button ho toh click karo
+        load_more = page.get_by_role("button", name=re.compile(r"load more|show more|see more", re.I)).first
+        if load_more.count() > 0 and load_more.is_visible():
+            try:
+                load_more.click(timeout=2000)
+                page.wait_for_timeout(1200)
+            except Exception:
+                pass
 
-    hrefs = page.evaluate(
-        """() => Array.from(document.querySelectorAll('a[href*="/campaigns/"]'))
-            .map(a => a.href)
-            .filter(h => /\\/campaigns\\/[A-Za-z0-9_-]{8,}/.test(h))"""
+        page.evaluate("() => window.scrollBy(0, Math.max(window.innerHeight * 1.4, 1400))")
+        page.wait_for_timeout(850)
+
+        curr_count = page.evaluate(
+            """() => new Set(
+                Array.from(document.querySelectorAll('a[href*="/campaigns/"]'))
+                    .map(a => a.href.split('?')[0].replace(/\\/$/, ''))
+                    .filter(h => /\\/campaigns\\/[A-Za-z0-9_-]{8,}/.test(h))
+            ).size"""
+        ) or 0
+
+        if curr_count > prev_count:
+            prev_count = curr_count
+            stale_rounds = 0
+        else:
+            stale_rounds += 1
+            if stale_rounds >= 3:
+                _log(f"[Scout] Reached end of Discover page at scroll {step} ({curr_count} total unique campaigns).")
+                break
+
+    # Har card ka URL + sirf usi single card ka text extract karo (starting carousel tak limited nahi)
+    cards = page.evaluate(
+        """() => {
+            const byUrl = new Map();
+            const links = Array.from(document.querySelectorAll('a[href*="/campaigns/"]'));
+            for (const a of links) {
+                const url = (a.href || '').split('?')[0].replace(/\\/$/, '');
+                if (!/\\/campaigns\\/[A-Za-z0-9_-]{8,}/.test(url)) continue;
+
+                // Single card container dhundho (jisme sirf yahi 1 campaign link ho)
+                let box = a;
+                let cur = a;
+                for (let d = 0; d < 4 && cur && cur.parentElement; d++) {
+                    const p = cur.parentElement;
+                    const distinct = new Set(
+                        Array.from(p.querySelectorAll('a[href*="/campaigns/"]'))
+                            .map(x => (x.href || '').split('?')[0].replace(/\\/$/, ''))
+                    );
+                    if (distinct.size === 1) {
+                        box = p;
+                        cur = p;
+                    } else {
+                        break;
+                    }
+                }
+                const text = (box.innerText || a.innerText || '').trim();
+                const prev = byUrl.get(url);
+                if (!prev || text.length > prev.length) {
+                    byUrl.set(url, text);
+                }
+            }
+            return Array.from(byUrl.entries()).map(([url, text]) => ({ url, text }));
+        }"""
     ) or []
 
     done_ids = _already_processed_ids()
-    unique: list[str] = []
-    seen: set[str] = set()
+    ranked_cards: list[tuple[float, str, str]] = []
+    pre_skipped = 0
 
-    for h in hrefs:
-        clean = h.split("?")[0].rstrip("/")
-        m = re.search(r"/campaigns/([A-Za-z0-9_-]+)", clean)
+    for idx, card in enumerate(cards):
+        url = card["url"]
+        m = re.search(r"/campaigns/([A-Za-z0-9_-]+)", url)
         cid = m.group(1) if m else ""
-        if clean in seen or (cid and cid in done_ids):
+        if cid and cid in done_ids:
             continue
-        seen.add(clean)
-        unique.append(clean)
 
-    _log(f"[Scout] Found {len(unique)} fresh campaign(s) on Discover (skipped {len(done_ids)} already processed).")
-    return unique[: max(limit * 4, limit)]
+        keep, pre_score, note = _quick_card_prescore(card.get("text", ""))
+        if not keep:
+            pre_skipped += 1
+            continue
+
+        # Slight tie-breaker without locking to top carousel
+        ranked_cards.append((pre_score, url, note))
+
+    ranked_cards.sort(key=lambda x: x[0], reverse=True)
+    _log(
+        f"[Scout] Full Discover scanned: {len(cards)} total | "
+        f"{pre_skipped} pre-filtered (exhausted/low budget) | "
+        f"{len(done_ids)} already processed | "
+        f"Deep-inspecting top {min(target_scan, len(ranked_cards))} across full page."
+    )
+
+    return [url for _, url, _ in ranked_cards[:target_scan]]
 
 
 def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) -> CampaignBrief:
