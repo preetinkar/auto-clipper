@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from agents.llm_router import generate_structured
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DISCOVER_URL = "https://contentrewards.com/c/campaigns"
+DEFAULT_DISCOVER_URL = os.getenv("CR_DISCOVER_URL", "https://contentrewards.com/c/discover").strip()
 
 GUIDELINE_DOMAINS = (
     "docs.google.com",
@@ -196,10 +196,36 @@ def _read_external_guidelines(context: BrowserContext, urls: list[str]) -> str:
 # Campaign Scraping & LLM Parsing
 # ---------------------------------------------------------------------------
 
+def _already_processed_ids() -> set[str]:
+    out_root = ROOT / "output"
+    if not out_root.exists():
+        return set()
+    return {
+        p.name
+        for p in out_root.iterdir()
+        if p.is_dir() and ((p / "published_clips.json").exists() or (p / "submitted_urls.json").exists())
+    }
+
+
 def _discover_campaign_urls(page: Page, discover_url: str, limit: int) -> list[str]:
-    _log(f"[Scout] Opening campaign feed -> {discover_url}")
+    _log(f"[Scout] Opening Discover feed -> {discover_url}")
     page.goto(discover_url, wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_timeout(4000)
+    page.wait_for_timeout(3500)
+
+    # Agar /c/discover redirect ho gaya ya Discover tab active nahi hai, toh nav mein "Discover" click karo
+    if "discover" not in (page.url or "").lower():
+        nav_discover = page.locator(
+            "a:has-text('Discover'), button:has-text('Discover'), [role='tab']:has-text('Discover')"
+        ).first
+        if nav_discover.count() > 0 and nav_discover.is_visible():
+            _log("[Scout] Clicking 'Discover' navigation tab...")
+            nav_discover.click()
+            page.wait_for_timeout(3500)
+
+    # Lazy-loaded cards load karne ke liye thoda scroll karo
+    for _ in range(3):
+        page.mouse.wheel(0, 1200)
+        page.wait_for_timeout(900)
 
     hrefs = page.evaluate(
         """() => Array.from(document.querySelectorAll('a[href*="/campaigns/"]'))
@@ -207,14 +233,21 @@ def _discover_campaign_urls(page: Page, discover_url: str, limit: int) -> list[s
             .filter(h => /\\/campaigns\\/[A-Za-z0-9_-]{8,}/.test(h))"""
     ) or []
 
+    done_ids = _already_processed_ids()
     unique: list[str] = []
     seen: set[str] = set()
+
     for h in hrefs:
         clean = h.split("?")[0].rstrip("/")
-        if clean not in seen:
-            seen.add(clean)
-            unique.append(clean)
-    return unique[: max(limit * 3, limit)]  # Extra scan buffer in case some get skipped
+        m = re.search(r"/campaigns/([A-Za-z0-9_-]+)", clean)
+        cid = m.group(1) if m else ""
+        if clean in seen or (cid and cid in done_ids):
+            continue
+        seen.add(clean)
+        unique.append(clean)
+
+    _log(f"[Scout] Found {len(unique)} fresh campaign(s) on Discover (skipped {len(done_ids)} already processed).")
+    return unique[: max(limit * 4, limit)]
 
 
 def _inspect_campaign(context: BrowserContext, page: Page, campaign_url: str) -> CampaignBrief:
