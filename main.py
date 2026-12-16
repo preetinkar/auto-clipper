@@ -381,7 +381,7 @@ def process_campaign(brief: dict, args: argparse.Namespace) -> None:
         import agents.editor as editor_mod
 
         # 3 & 4. Analyst + Editor (supports both single long-form video & multi-file pre-cut folders)
-        target_clips = 3
+        target_clips = 6
         source_paths = [
             p for p in (source_info.get("video_paths") or [source_info.get("video_path")]) if p and Path(p).exists()
         ]

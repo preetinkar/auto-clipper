@@ -334,6 +334,108 @@ def _render_vertical_clip(
             raise RuntimeError(f"FFmpeg render failed (exit code {ret_code}) for {out_name}")
 
 
+def _probe_duration(path: Path) -> float:
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+        stderr=subprocess.DEVNULL,
+    ).decode().strip()
+    return float(out or 0.0)
+
+
+def _trim_and_stitch_segments(
+    video_path: Path,
+    segments: list[dict],
+    out_raw_path: Path,
+    ws: Path,
+    prefix: str,
+    fade_d: float = 0.25,
+) -> list[tuple[float, float, float]]:
+    """Trims 1 or more segments and stitches them with smooth xfade + acrossfade. Returns timeline_map."""
+    if len(segments) == 1:
+        s, e = float(segments[0]["start"]), float(segments[0]["end"])
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-ss", f"{s:.3f}", "-i", str(video_path), "-t", f"{max(0.5, e - s):.3f}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "128k",
+                str(out_raw_path),
+            ],
+            check=True,
+        )
+        return [(s, e, 0.0)]
+
+    seg_files: list[Path] = []
+    seg_durs: list[float] = []
+    for i, seg in enumerate(segments):
+        s, e = float(seg["start"]), float(seg["end"])
+        seg_p = ws / f"{prefix}_seg{i}.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-ss", f"{s:.3f}", "-i", str(video_path), "-t", f"{max(0.5, e - s):.3f}",
+                "-vf", "fps=30,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-ar", "48000", "-ac", "2", "-c:a", "aac", "-b:a", "128k",
+                str(seg_p),
+            ],
+            check=True,
+        )
+        seg_files.append(seg_p)
+        seg_durs.append(_probe_duration(seg_p))
+
+    effective_fade = min(fade_d, min(seg_durs) / 3.0) if seg_durs else fade_d
+    effective_fade = max(0.05, effective_fade)
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for sf in seg_files:
+        cmd += ["-i", str(sf)]
+
+    fc_parts: list[str] = []
+    for i in range(len(seg_files)):
+        fc_parts.append(f"[{i}:v]settb=AVTB,fps=30,format=yuv420p[v{i}n]")
+
+    v_cur, a_cur = "v0n", "0:a"
+    cum_dur = seg_durs[0]
+    timeline_map: list[tuple[float, float, float]] = [(float(segments[0]["start"]), float(segments[0]["end"]), 0.0)]
+
+    for i in range(1, len(seg_files)):
+        offset = max(0.05, cum_dur - effective_fade)
+        v_next = "vout" if i == len(seg_files) - 1 else f"vx{i}"
+        a_next = "aout" if i == len(seg_files) - 1 else f"ax{i}"
+        fc_parts.append(f"[{v_cur}][v{i}n]xfade=transition=fade:duration={effective_fade:.3f}:offset={offset:.3f}[{v_next}]")
+        fc_parts.append(f"[{a_cur}][{i}:a]acrossfade=d={effective_fade:.3f}[{a_next}]")
+        timeline_map.append((float(segments[i]["start"]), float(segments[i]["end"]), offset))
+        cum_dur = offset + seg_durs[i]
+        v_cur, a_cur = v_next, a_next
+
+    cmd += [
+        "-filter_complex", ";".join(fc_parts),
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-c:a", "aac", "-b:a", "128k",
+        str(out_raw_path),
+    ]
+    subprocess.run(cmd, check=True)
+    for sf in seg_files:
+        sf.unlink(missing_ok=True)
+    return timeline_map
+
+
+def _remap_words_for_timeline(words: list[dict], timeline_map: list[tuple[float, float, float]]) -> list[dict]:
+    remapped: list[dict] = []
+    for orig_s, orig_e, tl_offset in timeline_map:
+        seg_len = orig_e - orig_s
+        for w in words:
+            ws_t, we_t = float(w["start"]), float(w["end"])
+            if we_t <= orig_s or ws_t >= orig_e:
+                continue
+            new_s = max(0.0, ws_t - orig_s) + tl_offset
+            new_e = min(seg_len, we_t - orig_s) + tl_offset
+            if new_e > new_s:
+                remapped.append({**w, "start": round(new_s, 3), "end": round(new_e, 3)})
+    return remapped
+
+
 def run_editor(
     analyst_output: dict,
     workspace: str | Path = "work",
@@ -380,8 +482,9 @@ def run_editor(
     final_outputs: list[dict] = []
 
     for idx, clip in enumerate(plan.get("clips", []), start=1):
-        start = float(clip["start"])
-        end = float(clip["end"])
+        segments = clip.get("segments") or [{"start": clip.get("start", 0.0), "end": clip.get("end", 0.0), "role": "single"}]
+        start = float(segments[0]["start"])
+        end = float(segments[-1]["end"])
         duration = end - start
         if duration < 5.0:
             continue
@@ -396,22 +499,13 @@ def run_editor(
 
         print(f"\n[Editor] Clip {idx}: '{clip['title']}' ({start:.1f}s -> {end:.1f}s)")
 
-        # Step 1: Frame-accurate trim
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-ss", str(start),
-                "-i", str(video_path),
-                "-t", str(duration),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-                "-c:a", "aac", "-b:a", "128k",
-                str(raw_clip_path),
-            ],
-            check=True,
-        )
+        # Step 1: Trim + stitch segments (xfade + acrossfade)
+        timeline_map = _trim_and_stitch_segments(video_path, segments, raw_clip_path, ws, f"{vid}_clip{idx}")
+        total_dur = _probe_duration(raw_clip_path)
+        remapped_words = _remap_words_for_timeline(words if add_captions else [], timeline_map)
 
         # Step 2: Word-level animated .ass captions (agar speech ya watermark ho)
-        has_ass = generate_ass_subtitles(words if add_captions else [], start, end, ass_path, watermark_text=watermark_text, caption_position=caption_position)
+        has_ass = generate_ass_subtitles(remapped_words, 0.0, total_dur, ass_path, watermark_text=watermark_text, caption_position=caption_position)
 
         # Step 3: 9:16 face-tracking crop + optional subtitle burn
         burn_ass = has_ass and (add_captions or bool(watermark_text))
@@ -447,6 +541,75 @@ def run_editor(
         print(f"[Editor] Ready -> {final_path}")
 
     return final_outputs
+
+
+def render_single_clip(
+    clip: dict,
+    clip_idx: int,
+    video_path: str | Path,
+    words: list[dict],
+    directives: dict | None = None,
+    ws: str | Path = "work",
+    out_dir: str | Path = "output",
+    slug: str = "clip",
+    watermark_text: str | None = None,
+) -> Path:
+    """Renders one clip (with optional stitched segments) and returns final mp4 path."""
+    ws = Path(ws)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    video_path = Path(video_path)
+    directives = directives or {}
+
+    add_captions = bool(directives.get("add_captions", True))
+    layout_mode = str(directives.get("layout_mode", "single_center"))
+    is_vertical = bool(directives.get("is_already_vertical", False))
+    left_on_top = bool(directives.get("split_left_on_top", True))
+    top_x_pct = float(directives.get("top_x_pct", 0.50))
+    bottom_x_pct = float(directives.get("bottom_x_pct", 0.20))
+    top_y_pct = float(directives.get("top_y_pct", 0.45))
+    bottom_y_pct = float(directives.get("bottom_y_pct", 0.45))
+    crop_width_pct = float(directives.get("crop_width_pct", 0.45))
+    min_h_pct = float(directives.get("min_h_pct", 0.68))
+    caption_position = str(directives.get("caption_position", "bottom"))
+
+    segments = clip.get("segments") or [{"start": clip.get("start", 0.0), "end": clip.get("end", 0.0), "role": "single"}]
+    raw_name = f"{slug}_clip{clip_idx}_raw.mp4"
+    ass_name = f"{slug}_clip{clip_idx}.ass"
+    final_name = f"{slug}_short{clip_idx}.mp4"
+    raw_path = ws / raw_name
+    ass_path = ws / ass_name
+    final_path = out_dir / final_name
+
+    timeline_map = _trim_and_stitch_segments(video_path, segments, raw_path, ws, f"{slug}_clip{clip_idx}")
+    total_dur = _probe_duration(raw_path)
+    remapped = _remap_words_for_timeline(words if add_captions else [], timeline_map)
+
+    has_ass = generate_ass_subtitles(remapped, 0.0, total_dur, ass_path, watermark_text=watermark_text, caption_position=caption_position)
+    burn_ass = has_ass and (add_captions or bool(watermark_text))
+    _render_vertical_clip(
+        raw_name,
+        ass_name if burn_ass else None,
+        final_name,
+        ws,
+        add_captions=add_captions,
+        layout_mode=layout_mode,
+        is_vertical=is_vertical,
+        left_on_top=left_on_top,
+        top_x_pct=top_x_pct,
+        bottom_x_pct=bottom_x_pct,
+        top_y_pct=top_y_pct,
+        bottom_y_pct=bottom_y_pct,
+        crop_width_pct=crop_width_pct,
+        min_h_pct=min_h_pct,
+    )
+    src_final = ws / final_name
+    if src_final.resolve() != final_path.resolve():
+        if final_path.exists():
+            final_path.unlink()
+        if src_final.exists():
+            shutil.move(str(src_final), str(final_path))
+    return final_path
 
 
 def main() -> None:

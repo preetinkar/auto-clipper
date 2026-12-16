@@ -25,7 +25,9 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from groq import Groq
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 from agents.llm_router import generate_structured
 
@@ -36,17 +38,45 @@ VISUAL_VIDEO_MAX_SEC = 1200.0  # <= 20 min -> 360p proxy upload; > 20 min -> key
 VISUAL_MAX_KEYFRAMES = 60
 
 
+class ClipSegment(BaseModel):
+    start: float = Field(description="Segment start time in seconds.")
+    end: float = Field(description="Segment end time in seconds.")
+    role: Literal["single", "hook_anchor", "main_body", "payoff"] = "single"
+
+
+class PlannedClip(BaseModel):
+    title: str
+    hook: str
+    reason: str
+    segments: list[ClipSegment] = Field(
+        description=(
+            "1 segment for a self-contained moment, OR 2-3 chronological/stitched segments "
+            "(e.g. a 5-12s intro/brand-mention hook stitched cleanly into a later 20-40s workflow/payoff)."
+        )
+    )
+    satisfies_rules: bool = Field(
+        default=True,
+        description="True ONLY if the spoken transcript inside `segments` satisfies EVERY campaign content_rule.",
+    )
+    compliance_quote: str = Field(
+        default="",
+        description="Exact spoken phrase from the selected segments proving mandatory brand/topic mention exists.",
+    )
+    description: str = ""
+
+
 class Clip(BaseModel):
     start: float
     end: float
     title: str
-    description: str
-    hook: str
-    reason: str
+    description: str = ""
+    hook: str = ""
+    reason: str = ""
+    segments: list[ClipSegment] = Field(default_factory=lambda: [])
 
 
 class ClipPlan(BaseModel):
-    clips: list[Clip]
+    clips: list[PlannedClip]
 
 
 def _get_field(item, key):
@@ -69,6 +99,25 @@ def _format_transcript_for_llm(segments: list[dict], max_chars: int = 65_000) ->
         lines.append(line)
         total += len(line) + 1
     return "\n".join(lines)
+
+
+def _dynamic_clip_bounds(duration: float) -> tuple[int, int]:
+    if duration <= 50.0:
+        return (1, 1)
+    if duration <= 120.0:
+        return (1, 2)
+    if duration <= 240.0:
+        return (1, 4)
+    return (2, 6)
+
+
+def _extract_mandatory_keywords(rules: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for r in (rules or []):
+        for m in re.findall(r'"([^"]+)"', str(r)):
+            if m.strip():
+                out.append(m.strip())
+    return list(dict.fromkeys(out))
 
 
 def _generate_with_retry(
@@ -410,14 +459,14 @@ def _resolve_platforms_text(campaign_brief: dict, target_platforms: list[str] | 
     return ", ".join(effective)
 
 
-def run_analyst(
+def transcribe_only(
     source_url: str,
     campaign_brief: dict,
     workspace: str | Path = "work",
-    model_name: str = "gemini-3.8-flash",
+    model_name: str = "gemini-3.5-flash",
     target_platforms: list[str] | None = None,
 ) -> dict:
-    """Source prepare -> ffprobe -> Whisper (ya Visual Fallback) -> Gemini viral clip plan."""
+    """Source prepare + ffprobe + Whisper transcription. Returns bundle (no LLM planning)."""
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg system PATH mein nahi mila.")
 
@@ -427,7 +476,6 @@ def run_analyst(
     raw_name = campaign_brief.get("campaign_name") or "campaign"
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", raw_name).strip("_").lower()[:24] or "campaign"
 
-    # 1. Source video ready karo + ffprobe validation
     video_path = _prepare_source(source_url, ws, slug)
     duration, width, height, has_audio = _probe_media(video_path)
     print(f"[Analyst] Probed video: {duration:.1f}s ({width}x{height}) | Audio: {has_audio}")
@@ -437,7 +485,6 @@ def run_analyst(
     words_data: list[dict] = []
     segments_data: list[dict] = []
 
-    # 2 & 3. Agar audio stream hai toh extract + Groq Whisper transcribe karo
     if has_audio:
         audio_path = ws / f"{slug}_audio.mp3"
         if not audio_path.exists():
@@ -469,37 +516,88 @@ def run_analyst(
         words_path.write_text("[]", encoding="utf-8")
         segments_path.write_text("[]", encoding="utf-8")
 
-    # 4. Campaign rules aur platform setup
-    min_d = max(10, int(campaign_brief.get("min_duration_sec") or 30))
-    max_d = max(min_d + 5, int(campaign_brief.get("max_duration_sec") or 60))
-    max_clips_rule = int(campaign_brief.get("max_clips") or 0)
-    num_clips = min(max_clips_rule, 5) if max_clips_rule > 0 else 3
+    meta_file = ws / "analysis_meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+    if source_url:
+        meta["source_url"] = source_url
+    meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    rules_text = "\n".join(f"- {r}" for r in (campaign_brief.get("content_rules") or []))
-    forbidden_text = "\n".join(f"- {r}" for r in (campaign_brief.get("forbidden_rules") or []))
-    hashtags_text = " ".join(campaign_brief.get("required_hashtags") or [])
-    platforms_text = _resolve_platforms_text(campaign_brief, target_platforms)
+    return {
+        "video_id": slug,
+        "video_path": str(video_path),
+        "words_path": str(words_path),
+        "segments_path": str(segments_path),
+        "duration": duration,
+        "has_audio": has_audio,
+        "width": width,
+        "height": height,
+        "words": words_data,
+        "segments": segments_data,
+        "analysis_mode": "transcript" if _has_usable_speech(words_data, segments_data, duration) else "visual_pending",
+    }
+
+
+def plan_clips_from_transcript(
+    transcript_bundle: dict,
+    brief: dict,
+    directives: dict | None = None,
+    work_dir: str | Path = "work",
+    model_name: str = "gemini-3.5-flash",
+    target_platforms: list[str] | None = None,
+) -> dict:
+    """Transcript bundle se flexible clip plan (segments + compliance) banata hai."""
+    ws = Path(work_dir)
+    ws.mkdir(parents=True, exist_ok=True)
+
+    video_path = Path(transcript_bundle["video_path"])
+    duration = float(transcript_bundle["duration"])
+    words_data = transcript_bundle.get("words") or []
+    segments_data = transcript_bundle.get("segments") or []
+    has_audio = bool(transcript_bundle.get("has_audio", True))
+    slug = transcript_bundle["video_id"]
+    words_path = Path(transcript_bundle.get("words_path") or (ws / f"{slug}_words.json"))
+    segments_path = Path(transcript_bundle.get("segments_path") or (ws / f"{slug}_segments.json"))
+
+    directives = directives or {}
+    min_d = max(10, int(brief.get("min_duration_sec") or 30))
+    max_d = max(min_d + 5, int(brief.get("max_duration_sec") or 60))
+    min_c, max_c = _dynamic_clip_bounds(duration)
+
+    rules_text = "\n".join(f"- {r}" for r in (brief.get("content_rules") or []))
+    forbidden_text = "\n".join(f"- {r}" for r in (brief.get("forbidden_rules") or []))
+    hashtags_text = " ".join(brief.get("required_hashtags") or [])
+    platforms_text = _resolve_platforms_text(brief, target_platforms)
+    must_keep = directives.get("must_keep_elements") or []
+
+    mandatory_kws = _extract_mandatory_keywords(brief.get("content_rules") or [])
 
     gemini_client = genai.Client()
     analysis_mode = "transcript"
-
     engine_used = f"Gemini ({model_name})"
+
+    raw_name = brief.get("campaign_name") or slug
     if _has_usable_speech(words_data, segments_data, duration):
         transcript_text = _format_transcript_for_llm(segments_data)
-        brief = campaign_brief
-
         prompt = f"""
-You are a viral short-form video analyst. Pick the top 3 high-retention vertical clips (30-58 seconds each) from this timestamped transcript.
+You are a senior short-form viral video editor.
+Video duration: {duration:.1f}s.
+Campaign Rules (MANDATORY): {brief.get('content_rules') or []}
+Forbidden Rules: {brief.get('forbidden_rules') or []}
+Visual Must-Keep Elements: {must_keep}
 
-Campaign: {brief.get('campaign_name', '')}
-Content Rules: {brief.get('content_rules') or 'None'}
-Forbidden Rules: {brief.get('forbidden_rules') or 'None'}
+DECISION RULES:
+1. FLEXIBLE CLIP COUNT ({min_c} to {max_c} clips):
+   - Do NOT force a fixed number of clips. Pick ONLY as many clips as the footage naturally supports with high retention and 100% rule compliance.
+   - Total combined duration per clip should be 18s to 58s (unless the entire source video is shorter).
+2. MANDATORY COMPLIANCE & SMART STITCHING:
+   - Every single clip MUST independently satisfy ALL Campaign Rules (for example, if rules require a "Perplexity" moment, the speaker MUST mention it inside that clip's segments).
+   - If the required brand intro/context happens early (e.g., 0s-14s) and the best standalone workflow/insight happens later (e.g., 58s-94s), STITCH them into one clip using 2 segments:
+     * Segment 1 (`hook_anchor`): Clean intro/brand mention ending at a natural sentence pause (5-14s).
+     * Segment 2 (`main_body`): The workflow/value segment starting cleanly on a sentence boundary (18-42s).
+   - If a continuous span already contains the brand mention AND full payoff, just use 1 segment (`role="single"`).
+3. Clean sentence boundaries only — never cut mid-word.
 
-Rules:
-- Start every clip on a strong spoken hook (zero dead intro).
-- End on a complete thought/punchline (no mid-sentence cuts).
-- Timestamps (`start`, `end`) MUST match the transcript timestamps accurately.
-- Return 3 non-overlapping clips with `start`, `end`, `title`, `hook`, `reason`, `description`.
+Return clips with `segments` (list of {{start,end,role}}), `title`, `hook`, `reason`, `description`, `satisfies_rules`, `compliance_quote`.
 
 Transcript:
 {transcript_text}
@@ -514,16 +612,18 @@ Transcript:
             system_prompt="You are a viral short-form video editor. Return strictly valid ClipPlan JSON.",
         )
         print(f"[Analyst] Selected {len(plan_obj.clips)} clip(s) via {engine_used}", flush=True)
-        raw_plan_json = plan_obj.model_dump_json()
+        parsed_plan = {"clips": [c.model_dump() for c in plan_obj.clips]}
     else:
         print("[Analyst] Usable speech nahi mili — switching to Gemini Visual Fallback...")
-        # Music hallucination words clear karo taaki silent/music clips pe galat captions burn na hon
         words_path.write_text("[]", encoding="utf-8")
+        segments_path.write_text("[]", encoding="utf-8")
+        words_data = []
+        segments_data = []
 
         visual_prompt = f"""
 You are a short-form clipping director ({platforms_text}) working on a paid Content Rewards campaign.
 This video has little or no spoken dialogue (gameplay, visual edit, B-roll, or music footage).
-Analyze the VISUALS (and music/action beats if audible) to pick the TOP {num_clips} highest-retention standalone clips.
+Analyze the VISUALS (and music/action beats if audible) to pick the TOP {min_c} to {max_c} highest-retention standalone clips.
 
 Campaign: {raw_name}
 Total Source Video Duration: {duration:.1f} seconds
@@ -544,6 +644,7 @@ Instructions:
 - Timestamps must be in seconds between 0 and {duration:.1f}.
 - Title must be punchy and under 60 characters.
 - Write a ready-to-paste caption/description for {platforms_text} containing all required hashtags.
+- Return each clip with segments: [{{"start":..,"end":..,"role":"single"}}].
 """
         if duration <= VISUAL_VIDEO_MAX_SEC:
             try:
@@ -562,27 +663,57 @@ Instructions:
                 gemini_client, model_name, video_path, duration, visual_prompt
             )
             analysis_mode = "visual_keyframes"
+        parsed_plan = json.loads(raw_plan_json)
 
-    parsed_plan = json.loads(raw_plan_json)
-
-    # Safety clamp: out-of-bounds ya ultra-short clips filter/clamp karo
+    # Compliance check + normalize
     valid_clips = []
     for c in parsed_plan.get("clips", []):
-        start = max(0.0, min(float(c["start"]), duration - 5.0))
-        end = max(start + 5.0, min(float(c["end"]), duration))
-        if end - start >= 5.0:
-            valid_clips.append({**c, "start": round(start, 2), "end": round(end, 2)})
+        segs = c.get("segments")
+        if not segs:
+            segs = [{"start": c.get("start", 0.0), "end": c.get("end", duration), "role": "single"}]
+            c["segments"] = segs
 
+        # stitched transcript text
+        text_parts = []
+        for seg in segs:
+            s, e = float(seg["start"]), float(seg["end"])
+            for st in segments_data:
+                if float(st.get("end", 0)) >= s - 1.0 and float(st.get("start", 0)) <= e + 1.0:
+                    text_parts.append(st.get("text", ""))
+        stitched = " ".join(text_parts)
+
+        ok = bool(c.get("satisfies_rules", True))
+        for kw in mandatory_kws:
+            if kw.lower() not in stitched.lower():
+                ok = False
+        if not ok:
+            print(f"[Analyst] Dropping non-compliant clip: {c.get('title','?')} (missing mandatory keyword)")
+            continue
+
+        # clamp segments
+        clamped_segs = []
+        for seg in segs:
+            s = max(0.0, min(float(seg["start"]), duration - 1.0))
+            e = max(s + 1.0, min(float(seg["end"]), duration))
+            clamped_segs.append({"start": round(s, 2), "end": round(e, 2), "role": seg.get("role", "single")})
+        c["segments"] = clamped_segs
+        c["start"] = clamped_segs[0]["start"]
+        c["end"] = clamped_segs[-1]["end"]
+        c["satisfies_rules"] = True
+        valid_clips.append(c)
+
+    valid_clips = valid_clips[:max_c]
     parsed_plan["clips"] = valid_clips
     plan_path = ws / f"{slug}_plan.json"
     plan_path.write_text(json.dumps(parsed_plan, indent=2, ensure_ascii=False), encoding="utf-8")
 
     meta_file = ws / "analysis_meta.json"
     meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
-    if source_url:
-        meta["source_url"] = source_url
+    if transcript_bundle.get("source_url"):
+        meta["source_url"] = transcript_bundle["source_url"]
+    else:
+        meta.setdefault("source_url", "")
     meta["analyst_engine"] = engine_used
-    meta["spoken_language"] = locals().get("detected_language") or meta.get("spoken_language", "en")
     meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"[Analyst] Done ({analysis_mode})! {len(valid_clips)} clip(s) planned -> {plan_path}")
@@ -593,8 +724,29 @@ Instructions:
         "plan_path": str(plan_path),
         "duration": duration,
         "analysis_mode": analysis_mode,
-        "required_overlay": campaign_brief.get("required_overlay_or_watermark", "None"),
+        "required_overlay": brief.get("required_overlay_or_watermark", "None"),
     }
+
+
+def run_analyst(
+    source_url: str,
+    campaign_brief: dict,
+    workspace: str | Path = "work",
+    model_name: str = "gemini-3.5-flash",
+    target_platforms: list[str] | None = None,
+) -> dict:
+    """Backward-compatible wrapper: transcribe + plan."""
+    bundle = transcribe_only(source_url, campaign_brief, workspace=workspace, model_name=model_name, target_platforms=target_platforms)
+    if source_url and not bundle.get("source_url"):
+        bundle["source_url"] = source_url
+    return plan_clips_from_transcript(
+        bundle,
+        campaign_brief,
+        directives=None,
+        work_dir=workspace,
+        model_name=model_name,
+        target_platforms=target_platforms,
+    )
 
 
 def main() -> None:

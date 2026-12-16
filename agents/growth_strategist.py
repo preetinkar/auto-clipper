@@ -328,6 +328,13 @@ def optimize_clips_metadata(
     forbidden_rules = merged_brief.get("forbidden_rules") or []
     content_rules = merged_brief.get("content_rules") or []
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    # no socials tag => skip search
+    rules_text_all = " ".join(content_rules + forbidden_rules).lower()
+    if "no social" in rules_text_all:
+        use_search = False
+
     handles = _resolve_creator_handles(
         creator_name=creator_name,
         campaign_name=campaign_name,
@@ -337,10 +344,11 @@ def optimize_clips_metadata(
         use_search=use_search,
     )
 
-    updated: list[dict] = []
+    updated: list[dict] = [None] * len(clips)  # type: ignore[list-item]
     engines_used: list[str] = []
 
-    for idx, orig in enumerate(clips):
+    def _one(idx: int):
+        orig = clips[idx]
         plan_match = plan_clips[idx] if idx < len(plan_clips) else {}
         start = orig.get("start", plan_match.get("start"))
         end = orig.get("end", plan_match.get("end"))
@@ -399,7 +407,6 @@ Requirements (set `clip_index` to {idx}):
             system_prompt="You are an elite short-form viral retention strategist and SEO copywriter. Output valid JSON only.",
         )
 
-        engines_used.append(engine_used)
         yt_tags = _clean_tags(required_tags + opt.youtube_hashtags)
         ig_tags = _clean_tags(required_tags + opt.instagram_hashtags)
 
@@ -420,30 +427,55 @@ Requirements (set `clip_index` to {idx}):
             platform_default_tag="#reels",
         )
 
-        updated.append(
-            {
-                **orig,
-                "title": opt.youtube_title.strip()[:95],
-                "description": yt_desc,
-                "youtube_title": opt.youtube_title.strip()[:95],
-                "youtube_description": yt_desc,
-                "youtube_mention": handles.youtube_handle,
-                "youtube_hashtags": yt_tags,
-                "instagram_caption": ig_caption,
-                "instagram_mention": handles.instagram_handle,
-                "instagram_hashtags": ig_tags,
-                "creator_name": handles.display_name,
-                "target_keywords": opt.target_keywords,
-                "content_analysis": opt.content_analysis.strip(),
-                "pinned_comment": opt.pinned_comment.strip(),
-                "applied_tricks": opt.applied_tricks,
-                "growth_optimized": True,
-                "growth_engine": engine_used,
-            }
-        )
+        return idx, {
+            **orig,
+            "title": opt.youtube_title.strip()[:95],
+            "description": yt_desc,
+            "youtube_title": opt.youtube_title.strip()[:95],
+            "youtube_description": yt_desc,
+            "youtube_mention": handles.youtube_handle,
+            "youtube_hashtags": yt_tags,
+            "instagram_caption": ig_caption,
+            "instagram_mention": handles.instagram_handle,
+            "instagram_hashtags": ig_tags,
+            "creator_name": handles.display_name,
+            "target_keywords": opt.target_keywords,
+            "content_analysis": opt.content_analysis.strip(),
+            "pinned_comment": opt.pinned_comment.strip(),
+            "applied_tricks": opt.applied_tricks,
+            "growth_optimized": True,
+            "growth_engine": engine_used,
+        }, engine_used
 
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_one, i) for i in range(len(clips))]
+        for f in futures:
+            idx, clip_out, engine_used = f.result()
+            updated[idx] = clip_out
+            engines_used.append(engine_used)
+
+    updated = [c for c in updated if c is not None]
     _print_preview(updated, ", ".join(dict.fromkeys(engines_used)))
     return updated, handles
+
+
+def generate_copy_parallel(
+    brief: dict,
+    clips: list[dict],
+    work_dir: str | Path | None = None,
+    use_search: bool = True,
+    target_platforms: list[str] | None = None,
+) -> list[dict]:
+    """Parallel copy generation wrapper used by main 4-wave pipeline."""
+    wd = Path(work_dir) if work_dir else None
+    updated, _ = optimize_clips_metadata(
+        clips,
+        campaign_brief=brief,
+        work_dir=wd,
+        target_platforms=target_platforms,
+        use_search=use_search,
+    )
+    return updated
 
 
 def optimize_plan_file(

@@ -1,6 +1,8 @@
 .env
 .venv/
 browser_profile/
+social_profile/
+logs/
 work/
 output/
 workspace/
