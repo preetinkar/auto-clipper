@@ -124,8 +124,10 @@ def generate(contents, schema: type[T] | None = None, *, models: list[str] | Non
             continue
         for attempt in range(2):
             try:
+                started = time.time()
                 out = _gemini(model, contents, schema, temperature, timeout_ms)
                 _reset(model)
+                _log(f"[LLM] {schema.__name__ if schema else 'text'} answered by {model} in {time.time() - started:.0f}s")
                 return out, f"Gemini ({model})"
             except Exception as e:
                 err = str(e)

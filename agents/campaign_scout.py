@@ -518,7 +518,8 @@ def _quick_card_prescore(card_text: str) -> tuple[bool, float, str]:
     return True, round(score, 1), f"pre={score:.1f} rpm=${rpm:.2f} left=${remaining_usd:,.0f}"
 
 
-def _discover_campaign_urls(page: Page, discover_url: str, target_scan: int, max_scrolls: int = 20) -> list[str]:
+def _discover_campaign_urls(page: Page, discover_url: str, target_scan: int, max_scrolls: int = 20,
+                            seen: set | None = None) -> list[str]:
     """Poore Discover page ko bottom tak scroll karke saare cards pre-score karta hai aur top candidates return karta hai."""
     _log(f"[Scout] Opening Discover feed -> {discover_url}")
     page.goto(discover_url, wait_until="domcontentloaded", timeout=30000)
@@ -601,7 +602,7 @@ def _discover_campaign_urls(page: Page, discover_url: str, target_scan: int, max
         }"""
     ) or []
 
-    done_ids = _already_processed_ids()
+    done_ids = _already_processed_ids() | (seen or set())
     ranked_cards: list[tuple[float, str, str]] = []
     pre_skipped = 0
 
@@ -743,6 +744,7 @@ def scout_campaigns(
     campaign_url: str = "",
     discover_url: str = DEFAULT_DISCOVER_URL,
     scan_count: int = 6,
+    seen: set | None = None,
 ) -> list[dict]:
     """Scans fresh Discover campaigns, filters dead/high-threshold ones, ranks by viability_score."""
     load_dotenv(ROOT / ".env")
@@ -761,13 +763,19 @@ def scout_campaigns(
         page = context.pages[0] if context.pages else context.new_page()
         try:
             target_scan = 1 if campaign_url else max(scan_count, limit * 3)
-            urls = [campaign_url.strip()] if campaign_url else _discover_campaign_urls(page, discover_url, target_scan)
+            urls = [campaign_url.strip()] if campaign_url else _discover_campaign_urls(page, discover_url, target_scan, seen=seen)
             if not urls:
                 _log("[Scout] Koi campaign URL nahi mila (confirm login via setup_login.py).")
                 return []
 
             for url in urls[:target_scan]:
-                brief = _inspect_campaign(context, page, url)
+                try:
+                    brief = _inspect_campaign(context, page, url)
+                except Exception as e:
+                    _log(f"[Scout] Could not inspect {url}: {str(e)[:150]}")
+                    continue
+                if seen is not None:
+                    seen.add(url.rstrip("/").split("/")[-1].split("?")[0])
                 if brief.skip_reason:
                     _log(f"[Scout][SKIP] {brief.campaign_name} -> {brief.skip_reason}")
                     continue
@@ -781,6 +789,8 @@ def scout_campaigns(
         for rank, b in enumerate(eligible, start=1):
             _log(f"  #{rank} [{b.viability_score}/100] {b.campaign_name} | {b.viability_notes} | Route={b.recommended_platforms}")
 
+    if seen is not None:  # eligible but over this round's limit: offer them again next round
+        seen.difference_update(b.campaign_url.rstrip("/").split("/")[-1].split("?")[0] for b in eligible[limit:])
     return [b.model_dump() for b in eligible[:limit]]
 
 

@@ -1,6 +1,7 @@
 """Auto-Clipper orchestrator.
 
-    python main.py --limit 1 --auto-all            # full autonomous run
+    python main.py --auto-all --loop               # full autonomous run, campaign after campaign
+    python main.py --auto-all --limit 1            # one campaign, then stop
     python main.py --resume <campaign_id> --auto-publish --auto-submit
     python main.py --resume <campaign_id> --dry-run    # render + QA + copy, post nothing
 
@@ -22,7 +23,8 @@ from dotenv import load_dotenv
 from agents import media
 from agents.analyst import plan_clips, transcribe, words_in
 from agents.campaign_joiner import join_campaign
-from agents.campaign_submitter import submit_published_clips
+from agents.campaign_submitter import (_collect_pending_links, _ledger_path_for,
+                                       _load_submitted_ledger, submit_published_clips)
 from agents.compliance import load_spec, missing_spoken
 from agents.editor import RENDER_VERSION, render_clip
 from agents.growth_strategist import write_copy
@@ -143,11 +145,14 @@ def build_clips(brief: dict, spec, work_dir: Path, out_dir: Path, manifest: Mani
     paths = usable_sources(brief, work_dir)
     guidance = guideline_notes(brief, work_dir, fetch_guideline_pdf(brief, work_dir))
 
+    failed: set[str] = set()
+
     def safe_analyze(path):
         try:
             return analyze_source(path, brief, spec, work_dir, guidance)
         except Exception as e:
             log(f"[Main] Source {Path(path).name} skipped this run: {e}")
+            failed.add(media.fingerprint(path))
             return []
 
     with ThreadPoolExecutor(min(3, len(paths))) as pool:
@@ -176,7 +181,7 @@ def build_clips(brief: dict, spec, work_dir: Path, out_dir: Path, manifest: Mani
     # Clips from an older plan/rules must never reach the publisher.
     current = set(todo)
     for cid, entry in manifest.clips.items():
-        if cid not in current and not manifest.is_posted(entry):
+        if cid not in current and not manifest.is_posted(entry) and entry["source_fp"] not in failed:
             entry["status"] = "superseded"
     manifest.save()
 
@@ -191,6 +196,13 @@ def build_clips(brief: dict, spec, work_dir: Path, out_dir: Path, manifest: Mani
                 manifest.clips[cid]["status"] = "error"
                 log(f"[Main] Clip '{manifest.clips[cid]['title']}' failed: {e}")
     manifest.save()
+
+
+def target_platforms(brief: dict, args) -> list[str]:
+    platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    routed = [p.lower() for p in brief.get("recommended_platforms") or []]
+    explicit = any(a.startswith("--platforms") for a in sys.argv[1:])
+    return [p for p in platforms if p in routed] if routed and not explicit else platforms
 
 
 def process_campaign(brief: dict, args) -> bool:
@@ -241,15 +253,12 @@ def process_campaign(brief: dict, args) -> bool:
         log("[Main] No clip passed every gate; nothing to publish.")
         return False
 
-    platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
-    routed = [p.lower() for p in brief.get("recommended_platforms") or []]
-    explicit = any(a.startswith("--platforms") for a in sys.argv[1:])
-    if routed and not explicit:
-        platforms = [p for p in platforms if p in routed]
-
+    platforms = target_platforms(brief, args)
     if args.dry_run or not args.auto_publish:
         for c in ready.values():
             log(f"[Main] Ready (not posted) -> {Path(c['file']).name} -> {platforms}\n{c['copy']['youtube_description']}\n")
+        if not args.dry_run:
+            log("[Main] Nothing was posted: add --auto-all (or --auto-publish --auto-submit) to post.")
         return True
 
     if manifest.data.get("legacy_published") and not args.allow_legacy_republish:
@@ -273,12 +282,91 @@ def process_campaign(brief: dict, args) -> bool:
     return True
 
 
+def handle(brief: dict, args) -> None:
+    """One campaign; its failure never stops the run."""
+    try:
+        process_campaign(brief, args)
+    except LLMUnavailable as e:
+        log(f"[Main] AI providers unavailable for this campaign, progress is cached: {e}")
+    except Exception as e:
+        log(f"[Main][FAIL] {brief.get('campaign_name')}: {type(e).__name__}: {e}")
+
+
+def retry_leftovers(args, quota: UploadLog) -> set[str]:
+    """Finish earlier campaigns: clips held by the daily limit or an outage, and unsubmitted links."""
+    handled = set()
+    for path in sorted(OUTPUT_DIR.glob("*/manifest.json")):
+        cid = path.parent.name
+        try:
+            brief = read_json(WORK_DIR / cid / "campaign_brief.json", None)
+            if brief is None:
+                continue
+            manifest = Manifest(path.parent)
+            targets = [p for p in target_platforms(brief, args) if quota.allowed(p)]
+            blocked = manifest.data.get("legacy_published") and not args.allow_legacy_republish
+            waiting = not blocked and targets and any(
+                c["status"] == "qa_deferred" or (c["status"] == "qa_passed" and any(
+                    c["publish"].get(p, {}).get("status") not in ("uploading", "unknown", "published")
+                    for p in targets))
+                for c in manifest.clips.values())
+            if waiting:
+                handled.add(cid)
+                handle(brief, args)
+                continue
+            published = path.parent / "published_clips.json"
+            if args.auto_submit and published.exists() and manifest.published_records():
+                ledger_path = _ledger_path_for(published)
+                url = brief.get("campaign_url") or f"https://contentrewards.com/c/campaigns/{cid}"
+                if _collect_pending_links(published, _load_submitted_ledger(ledger_path, url))[0]:
+                    log(f"[Main] Submit (retry) {cid} -> "
+                        f"{submit_published_clips(url, published, headless=args.headless)}")
+        except Exception as e:
+            log(f"[Main] Could not finish earlier campaign {cid}: {e}")
+    return handled
+
+
+def run(args) -> None:
+    from agents.campaign_scout import scout_campaigns
+
+    publishing = args.auto_publish and not args.dry_run
+    quota = UploadLog(OUTPUT_DIR / "_upload_log.json")
+    seen: set[str] = set()
+    while True:
+        if publishing:
+            seen |= retry_leftovers(args, quota)
+            wanted = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+            if args.loop and not any(quota.allowed(p) for p in wanted):
+                log(f"[Main] Daily upload limit reached. Checking again in {args.wait_minutes} min.")
+                time.sleep(args.wait_minutes * 60)
+                seen.clear()
+                continue
+        try:
+            briefs = scout_campaigns(limit=args.limit, headless=args.headless, seen=seen)
+        except Exception as e:
+            if not args.loop:
+                raise
+            log(f"[Main] Scout failed: {e}")
+            briefs = []
+        for number, brief in enumerate(briefs, 1):
+            log(f"\n[Main] Campaign {number}/{len(briefs)} of this round")
+            seen.add(campaign_id(brief))
+            handle(brief, args)
+        if not args.loop:
+            return
+        if not briefs:
+            log(f"[Main] No new campaigns. Waiting {args.wait_minutes} min (Ctrl+C to stop).")
+            time.sleep(args.wait_minutes * 60)
+            seen.clear()
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     load_dotenv(ROOT / ".env")
     p = argparse.ArgumentParser(description="Content Rewards auto-clipper")
-    p.add_argument("--limit", type=int, default=1, help="campaigns to process")
+    p.add_argument("--limit", type=int, default=4, help="campaigns per round")
+    p.add_argument("--loop", action="store_true", help="keep going through new campaigns until Ctrl+C")
+    p.add_argument("--wait-minutes", type=int, default=60, help="pause when there is nothing new to do")
     p.add_argument("--max-clips", type=int, default=6, help="clips per campaign")
     p.add_argument("--resume", default="", help="campaign id")
     p.add_argument("--platforms", default="youtube,instagram")
@@ -291,27 +379,17 @@ def main() -> None:
     if args.auto_all:
         args.auto_join = args.auto_publish = args.auto_submit = True
 
-    if args.resume:
-        cid = args.resume.strip()
-        brief = read_json(WORK_DIR / cid / "campaign_brief.json", None)
-        if brief is None:
-            sys.exit(f"No cached brief: work/{cid}/campaign_brief.json")
-        briefs = [brief]
-    else:
-        from agents.campaign_scout import scout_campaigns
-        briefs = scout_campaigns(limit=max(args.limit * 3, 3), headless=args.headless)
-
-    done = 0
-    for brief in briefs:
-        if done >= args.limit:
-            break
-        try:
-            done += bool(process_campaign(brief, args))
-        except LLMUnavailable as e:
-            log(f"[Main] AI providers unavailable, rerun later (progress is cached): {e}")
-            break
-        except Exception as e:
-            log(f"[Main][FAIL] {brief.get('campaign_name')}: {type(e).__name__}: {e}")
+    try:
+        if args.resume:
+            cid = args.resume.strip()
+            brief = read_json(WORK_DIR / cid / "campaign_brief.json", None)
+            if brief is None:
+                sys.exit(f"No cached brief: work/{cid}/campaign_brief.json")
+            handle(brief, args)
+        else:
+            run(args)
+    except KeyboardInterrupt:
+        log("\n[Main] Stopped. Progress is saved; run the same command to continue.")
 
 
 if __name__ == "__main__":

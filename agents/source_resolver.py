@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import urllib.request
@@ -324,7 +325,11 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
         except Exception:
             pass
 
+    allow_search = os.getenv("ALLOW_SEARCH_FOOTAGE") == "1"
     cached_vids = _find_cached_videos(work_dir)
+    if cached_vids and existing_meta.get("origin") == "youtube_search" and not allow_search:
+        raise RuntimeError("Cached footage came from a YouTube search, not from the campaign. Not using it "
+                           "(ALLOW_SEARCH_FOOTAGE=1 to override).")
     if cached_vids:
         _log(f"[SourceResolver] Cached source found -> {len(cached_vids)} video(s): {[v.name for v in cached_vids]}")
         return {
@@ -388,6 +393,10 @@ def resolve_source(brief: dict, work_dir: Path) -> dict:
             "Campaign strictly requires provided footage (`only_provided_footage=True`), "
             "aur koi provided asset link download nahi ho paya — YouTube search fallback blocked."
         )
+
+    if not chosen_url and not allow_search:
+        raise RuntimeError("The campaign gives no downloadable footage; not guessing with a YouTube search "
+                           "(ALLOW_SEARCH_FOOTAGE=1 to override).")
 
     # Priority 3: YouTube search fallback + LLM picker (with DRM/error retry across candidates)
     if not chosen_url:

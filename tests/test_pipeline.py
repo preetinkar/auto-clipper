@@ -15,6 +15,8 @@ from agents.editor import render_clip  # noqa: E402
 from agents.framing import layout_for_shot  # noqa: E402
 from agents.llm_router import LLMUnavailable  # noqa: E402
 from agents.state import Manifest  # noqa: E402
+import main  # noqa: E402
+from agents import source_resolver  # noqa: E402
 
 
 def words(text, start=0.0, step=0.5):
@@ -163,6 +165,33 @@ class Disclosure(unittest.TestCase):
                 mock.patch.object(publisher, "_set_yt_textbox_text") as typed:
             publisher._disclose_paid_promotion(mock.Mock(), mock.Mock(), "My clip #shorts")
         self.assertEqual(typed.call_args.args[2], "#ad\nMy clip #shorts")
+
+
+class Loop(unittest.TestCase):
+    def test_loop_moves_on_and_a_failing_campaign_does_not_stop_it(self):
+        rounds = [[{"campaign_url": "https://c/campaigns/a"}, {"campaign_url": "https://c/campaigns/b"}],
+                  [{"campaign_url": "https://c/campaigns/c"}], []]
+        args = mock.Mock(auto_publish=False, dry_run=False, loop=True, limit=4, wait_minutes=1)
+        done = []
+
+        def process(brief, _):
+            done.append(main.campaign_id(brief))
+            if done[-1] == "a":
+                raise RuntimeError("boom")
+
+        with mock.patch("agents.campaign_scout.scout_campaigns", side_effect=rounds), \
+                mock.patch.object(main, "process_campaign", side_effect=process), \
+                mock.patch.object(main.time, "sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                main.run(args)
+        self.assertEqual(done, ["a", "b", "c"])
+
+    def test_search_footage_is_refused(self):
+        work = Path(tempfile.mkdtemp())
+        with mock.patch.object(source_resolver, "_extract_yt_candidates") as search:
+            with self.assertRaisesRegex(RuntimeError, "not guessing"):
+                source_resolver.resolve_source({"campaign_name": "Tyr"}, work)
+        search.assert_not_called()
 
 
 class Submitting(unittest.TestCase):

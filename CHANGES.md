@@ -21,6 +21,11 @@
 - Creator handle web search removed.
 - Source files are kept unless you pass --cleanup.
 
+## Running unattended
+    python main.py --auto-all --loop --cleanup
+Without --loop it does one round of --limit campaigns (default 4). Footage found by YouTube search is
+refused unless ALLOW_SEARCH_FOOTAGE=1.
+
 ## Settings (.env)
     GEMINI_MODEL_CHAIN=gemini-3.5-flash,gemini-3.5-flash-lite
     VISUAL_DIRECTOR_MODELS=gemini-3.5-flash,gemini-3.5-flash-lite

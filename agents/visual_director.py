@@ -125,7 +125,7 @@ Exact crop coordinates are computed by face detection; only say which side each 
     d, engine = _vision(parts, EditDirectives)
     result = {**d.model_dump(), "director_engine": engine}
     atomic_write(cache, result)
-    print(f"[VisualDirector] {result['layout_mode']}, source captions={result['existing_captions_position']}", flush=True)
+    print(f"[VisualDirector] {result['layout_mode']}, source captions={result['existing_captions_position']} ({engine})", flush=True)
     return result
 
 
