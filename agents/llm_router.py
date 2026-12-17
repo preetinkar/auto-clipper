@@ -1,214 +1,160 @@
-"""Shared Multi-Tier LLM Router for all agents.
-
-Fallback order (when use_lite_before_groq=True):
-    1. Best Gemini models in GEMINI_MODEL_CHAIN (skips 503/504/429/404 immediately)
-    2. Gemini Lite models (3.5-flash-lite, 3.1-flash-lite)
-    3. Groq live active chat model (auto-discovered via models.list())
-"""
-
+"""LLM router: retry with backoff, per-model circuit breaker, Groq text fallback. Thread-safe."""
 from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import threading
+import time
+from pathlib import Path
 from typing import TypeVar
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from groq import Groq
 from pydantic import BaseModel
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-load_dotenv(os.path.join(ROOT, ".env"))
-
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_GEMINI_CHAIN = [
-    "gemini-3.5-flash-lite",
-]
 
-# Jo model is run mein fail/timeout ho gaya, use baaki clips pe dubara try mat karo
-_SKIPPED_MODELS: set[str] = set()
+class LLMUnavailable(RuntimeError):
+    """Every provider failed. Callers must defer the work, never assume success."""
 
-NON_CHAT_HINTS = (
-    "whisper", "tts", "playai", "orpheus", "guard", "safeguard",
-    "embed", "rerank", "moderation", "audio", "speech", "compound",
-)
-PREFERRED_GROQ_HINTS = (
-    "gpt-oss-120b", "llama-4-maverick", "llama-4-scout",
-    "qwen", "kimi", "llama-3.3", "llama", "deepseek", "gpt-oss-20b",
-)
+
+_lock = threading.Lock()
+_open_until: dict[str, float] = {}
+_strikes: dict[str, int] = {}
 
 
 def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def get_gemini_chain(use_lite_before_groq: bool = True) -> list[str]:
-    raw_chain = (os.getenv("GEMINI_MODEL_CHAIN") or "").strip()
-    if raw_chain:
-        models = [m.strip() for m in raw_chain.split(",") if m.strip()]
-    else:
-        models = list(DEFAULT_GEMINI_CHAIN)
-
-    if not use_lite_before_groq:
-        models = [m for m in models if "lite" not in m.lower()]
-
-    return list(dict.fromkeys(models))
+def models_from_env(var: str = "GEMINI_MODEL_CHAIN") -> list[str]:
+    raw = os.getenv(var) or "gemini-3.5-flash,gemini-3.5-flash-lite"
+    return [m.strip() for m in raw.split(",") if m.strip()]
 
 
-def _extract_json_block(raw: str) -> str:
-    txt = (raw or "").strip()
-    if txt.startswith("```"):
-        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.I).strip()
-    start = txt.find("{")
-    end = txt.rfind("}")
-    return txt[start : end + 1] if start != -1 and end != -1 else txt
+def _trip(model: str, seconds: float | None = None) -> None:
+    with _lock:
+        _strikes[model] = _strikes.get(model, 0) + 1
+        cool = seconds or min(600, 60 * 2 ** (_strikes[model] - 1))
+        _open_until[model] = time.time() + cool
+    _log(f"[LLM] {model} cooling down for {cool:.0f}s")
 
 
-def _get_live_groq_models(groq_client: Groq) -> list[str]:
-    env_model = (os.getenv("GROQ_MODEL") or "").strip()
-    candidates: list[str] = [env_model] if env_model else []
-
-    live = groq_client.models.list().data or []
-    chat_ids = [
-        m.id
-        for m in live
-        if getattr(m, "id", None)
-        and getattr(m, "active", True)
-        and not any(bad in m.id.lower() for bad in NON_CHAT_HINTS)
-    ]
-
-    def _rank(mid: str) -> tuple[int, str]:
-        low = mid.lower()
-        for idx, hint in enumerate(PREFERRED_GROQ_HINTS):
-            if hint in low:
-                return (idx, mid)
-        return (len(PREFERRED_GROQ_HINTS), mid)
-
-    for mid in sorted(chat_ids, key=_rank):
-        if mid not in candidates:
-            candidates.append(mid)
-
-    if not candidates:
-        raise RuntimeError("Groq account par koi active chat model nahi mila.")
-    return candidates[:4]
+def _reset(model: str) -> None:
+    with _lock:
+        _strikes.pop(model, None)
+        _open_until.pop(model, None)
 
 
-def _call_gemini_once(
-    model_name: str,
-    prompt: str,
-    schema_cls: type[T] | None,
-    temperature: float,
-    timeout_ms: int,
-) -> T | str:
+def _is_open(model: str) -> bool:
+    with _lock:
+        return _open_until.get(model, 0) > time.time()
+
+
+def _transient(err: str) -> bool:
+    return any(k in err for k in ("429", "500", "502", "503", "504", "UNAVAILABLE",
+                                  "RESOURCE_EXHAUSTED", "timed out", "Timeout", "DEADLINE"))
+
+
+def _gemini(model: str, contents, schema, temperature: float, timeout_ms: int):
     client = genai.Client(http_options=types.HttpOptions(timeout=timeout_ms))
     try:
-        cfg_kwargs: dict = {"temperature": temperature}
-        if schema_cls is not None:
-            cfg_kwargs["response_mime_type"] = "application/json"
-            cfg_kwargs["response_schema"] = schema_cls
-
-        res = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(**cfg_kwargs),
-        )
+        cfg: dict = {"temperature": temperature}
+        if schema is not None:
+            cfg.update(response_mime_type="application/json", response_schema=schema)
+        res = client.models.generate_content(model=model, contents=contents,
+                                             config=types.GenerateContentConfig(**cfg))
         text = (res.text or "").strip()
         if not text:
-            raise RuntimeError(f"Empty response from {model_name}")
-        return schema_cls.model_validate_json(text) if schema_cls else text
+            raise RuntimeError("empty response")
+        return schema.model_validate_json(text) if schema else text
     finally:
+        client.close()
+
+
+def _groq(prompt: str, schema, temperature: float, system_prompt: str):
+    from groq import Groq
+
+    client = Groq()
+    models = [m for m in (os.getenv("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b") if m]
+    user = prompt
+    if schema is not None:
+        user += ("\n\nReturn ONLY one JSON object matching this JSON Schema:\n"
+                 + json.dumps(schema.model_json_schema()))
+    last = None
+    for model in dict.fromkeys(models):
+        if _is_open(model):
+            continue
         try:
-            client.close()
-        except Exception:
-            pass
-
-
-def _call_groq_fallback(
-    prompt: str,
-    schema_cls: type[T] | None,
-    temperature: float,
-    system_prompt: str,
-) -> tuple[T | str, str]:
-    groq_client = Groq()
-    models_to_try = _get_live_groq_models(groq_client)
-
-    user_content = prompt
-    if schema_cls is not None:
-        schema_json = json.dumps(schema_cls.model_json_schema(), indent=2)
-        user_content = (
-            f"{prompt}\n\n"
-            "Return ONLY a single valid JSON object strictly conforming to this JSON Schema "
-            "(no markdown fences, no commentary):\n"
-            f"{schema_json}"
-        )
-
-    last_err: Exception | None = None
-    for model_id in models_to_try:
-        _log(f"[LLMRouter] Trying Groq fallback ({model_id})...")
-        try:
-            kwargs: dict = {
-                "model": model_id,
-                "temperature": temperature,
-                "timeout": 60.0,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-            }
-            if schema_cls is not None:
+            kwargs: dict = {"model": model, "temperature": temperature, "timeout": 90.0,
+                            "messages": [{"role": "system", "content": system_prompt},
+                                         {"role": "user", "content": user}]}
+            if schema is not None:
                 kwargs["response_format"] = {"type": "json_object"}
-
-            comp = groq_client.chat.completions.create(**kwargs)
-            raw = (comp.choices[0].message.content or "").strip()
-            if not raw:
-                raise RuntimeError("Empty Groq response.")
-            if schema_cls is not None:
-                return schema_cls.model_validate_json(_extract_json_block(raw)), model_id
-            return raw, model_id
+            raw = (client.chat.completions.create(**kwargs).choices[0].message.content or "").strip()
+            if schema is None:
+                return raw, model
+            match = re.search(r"\{.*\}", raw, re.S)
+            return schema.model_validate_json(match.group(0) if match else raw), model
         except Exception as e:
-            last_err = e
-            _log(f"[LLMRouter] Groq '{model_id}' failed ({str(e)[:110]}), trying next...")
+            last = e
+            _log(f"[LLM] Groq {model} failed: {str(e)[:120]}")
+            _trip(model)
+    raise LLMUnavailable(f"Groq unavailable: {last}")
 
-    raise last_err or RuntimeError("All Groq fallback models failed.")
+
+def generate(contents, schema: type[T] | None = None, *, models: list[str] | None = None,
+             temperature: float = 0.2, timeout_ms: int = 90_000, groq_fallback: bool = True,
+             system_prompt: str = "You output only valid JSON matching the schema.") -> tuple[T, str]:
+    """contents: str, or a list of parts (multimodal; Groq fallback is skipped then)."""
+    errors: list[str] = []
+    chain = models or models_from_env()
+    with _lock:
+        wait = min(_open_until.get(m, 0) for m in chain) - time.time()
+    if 0 < wait <= 120:  # short outage: waiting beats deferring the whole campaign
+        time.sleep(wait)
+    for model in chain:
+        if _is_open(model):
+            errors.append(f"{model}: cooling down")
+            continue
+        for attempt in range(3):
+            try:
+                out = _gemini(model, contents, schema, temperature, timeout_ms)
+                _reset(model)
+                return out, f"Gemini ({model})"
+            except Exception as e:
+                err = str(e)
+                _log(f"[LLM] {model} attempt {attempt + 1} failed: {err[:140]}")
+                errors.append(f"{model}: {err[:100]}")
+                if "PerDay" in err or "per day" in err:
+                    _trip(model, 3600)
+                    break
+                if "404" in err:
+                    _trip(model, 3600)
+                    break
+                if not _transient(err):
+                    break  # bad request / schema problem: cooling down would not help
+                if attempt == 2:
+                    _trip(model)
+                else:
+                    time.sleep(2 ** (attempt + 1) + random.random())
+    if groq_fallback and isinstance(contents, str):
+        out, model = _groq(contents, schema, temperature, system_prompt)
+        return out, f"Groq ({model})"
+    raise LLMUnavailable("; ".join(errors[-4:]) or "no models configured")
 
 
-def generate_structured(
-    prompt: str,
-    schema_cls: type[T],
-    *,
-    temperature: float = 0.4,
-    use_lite_before_groq: bool = True,
-    timeout_ms: int = 15_000,
-    system_prompt: str = "You are a precise assistant. Always output valid JSON matching the requested schema.",
-) -> tuple[T, str]:
-    """Runs active Gemini chain (skipping already-failed models) -> Groq fallback."""
-    chain = [
-        m for m in get_gemini_chain(use_lite_before_groq=use_lite_before_groq)
-        if m not in _SKIPPED_MODELS
-    ]
-
-    for idx, model_name in enumerate(chain, start=1):
-        _log(f"[LLMRouter] Trying Gemini {idx}/{len(chain)} ({model_name})...")
-        try:
-            parsed = _call_gemini_once(
-                model_name=model_name,
-                prompt=prompt,
-                schema_cls=schema_cls,
-                temperature=temperature,
-                timeout_ms=timeout_ms,
-            )
-            return parsed, f"Gemini ({model_name})"  # type: ignore[return-value]
-        except Exception as e:
-            _SKIPPED_MODELS.add(model_name)
-            _log(f"[LLMRouter] {model_name} failed (cached skip for this run) -> {str(e)[:100]}")
-
-    parsed_groq, groq_model = _call_groq_fallback(
-        prompt=prompt,
-        schema_cls=schema_cls,
-        temperature=temperature,
-        system_prompt=system_prompt,
-    )
-    return parsed_groq, f"Groq ({groq_model})"  # type: ignore[return-value]
+def generate_structured(prompt: str, schema_cls: type[T], *, temperature: float = 0.4,
+                        use_lite_before_groq: bool = True, timeout_ms: int = 60_000,
+                        system_prompt: str = "You output only valid JSON matching the schema.") -> tuple[T, str]:
+    """Backward-compatible entry point used by scout and source resolver."""
+    models = models_from_env()
+    if not use_lite_before_groq:
+        models = [m for m in models if "lite" not in m]
+    return generate(prompt, schema_cls, models=models, temperature=temperature,
+                    timeout_ms=timeout_ms, system_prompt=system_prompt)

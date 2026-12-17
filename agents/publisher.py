@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -113,12 +114,12 @@ YT_URL_RE = re.compile(
 
 def _extract_youtube_url(page: Page) -> str:
     """Upload dialog ya publish share modal se live YouTube/Shorts URL nikalta hai."""
+    # Only links inside the upload/share dialogs: other links on the page are OTHER videos.
     selectors = [
+        "ytcp-video-share-dialog a[href*='youtu']",
+        "ytcp-uploads-dialog a[href*='youtu']",
         "#share-url",
-        "a[href*='youtube.com/shorts/']",
-        "a[href*='youtu.be/']",
         "span.video-url-fadeable a",
-        "ytcp-video-info a[href*='youtu']",
     ]
     for sel in selectors:
         loc = page.locator(sel)
@@ -138,14 +139,6 @@ def _extract_youtube_url(page: Page) -> str:
             except Exception:
                 pass
 
-    # Regex fallback: poore page HTML/text se video link uthao
-    try:
-        body_text = page.locator("body").inner_text(timeout=3000)
-        m = YT_URL_RE.search(body_text)
-        if m:
-            return m.group(0)
-    except Exception:
-        pass
     return ""
 
 
@@ -266,6 +259,7 @@ def _upload_youtube_short(
     title: str,
     description: str,
     dry_run: bool = False,
+    on_commit=None,
 ) -> str:
     """YouTube Studio mein Short upload karta hai aur full processing + publish confirm hone par hi tab close karta hai."""
     page = context.new_page()
@@ -336,6 +330,9 @@ def _upload_youtube_short(
         if not_for_kids.count() > 0:
             not_for_kids.first.click()
 
+        if os.getenv("YT_PAID_PROMOTION", "on") != "off":
+            _disclose_paid_promotion(page, desc_box, description)
+
         video_url = _extract_youtube_url(page)
 
         # 4. Next -> Next -> Next -> Visibility
@@ -358,6 +355,8 @@ def _upload_youtube_short(
         # 7. Publish click karo aur reliable confirmation ka wait karo
         done_btn = page.locator("#done-button")
         done_btn.wait_for(state="visible", timeout=15000)
+        if on_commit:
+            on_commit()
         done_btn.click()
 
         print("[Publisher][YT] Publish clicked, confirming publish & capturing URL...")
@@ -394,15 +393,6 @@ def _upload_youtube_short(
         if not video_url:
             video_url = _extract_youtube_url(page)
 
-        # Last-resort fallback: agar Studio direct content list pe aa gaya ho toh newest video ka ID uthao
-        if not video_url:
-            first_row_link = page.locator("a#video-title[href*='/video/']").first
-            if first_row_link.count() > 0:
-                href = first_row_link.get_attribute("href") or ""
-                m_id = re.search(r"/video/([A-Za-z0-9_-]{11})", href)
-                if m_id:
-                    video_url = f"https://youtube.com/shorts/{m_id.group(1)}"
-
         if not confirmed and not video_url:
             raise TimeoutError("YouTube publish confirmation aur URL dono nahi mile.")
 
@@ -410,6 +400,33 @@ def _upload_youtube_short(
         return video_url
     finally:
         page.close()
+
+
+def _declare_paid_promotion(page: Page) -> None:
+    """Tick YouTube's paid-promotion box."""
+    more = page.locator("ytcp-button#toggle-button").first
+    if more.count() and more.is_visible():
+        more.click()
+        page.wait_for_timeout(800)
+    box = page.locator("ytcp-checkbox-lit#has-ppp, #has-ppp").first
+    if not box.count():
+        box = page.get_by_role("checkbox", name=re.compile("paid promotion", re.I)).first
+    if not box.count():
+        raise RuntimeError("checkbox not found")
+    box.scroll_into_view_if_needed()
+    if (box.get_attribute("aria-checked") or "").lower() != "true":
+        box.click()
+        page.wait_for_timeout(500)
+
+
+def _disclose_paid_promotion(page: Page, desc_box, description: str) -> None:
+    """Paid clips must be disclosed. If the checkbox can't be used, say #ad in the text and carry on."""
+    try:
+        _declare_paid_promotion(page)
+    except Exception as e:
+        print(f"[Publisher][YT] WARNING: paid-promotion box not ticked ({str(e)[:100]}); adding #ad instead.")
+        if not re.search(r"(?<!\w)#ad\b", description, re.I):
+            _set_yt_textbox_text(page, desc_box, f"#ad\n{description}"[:4500], multiline=True)
 
 
 def _build_instagram_caption(clip: dict, pack: dict) -> str:
@@ -449,6 +466,13 @@ def _build_instagram_caption(clip: dict, pack: dict) -> str:
         caption = f"{caption}\n\n{' '.join(missing_tags[:10])}"
 
     return caption[:2150].strip()
+
+
+def _reel_links(page: Page, profile_href: str) -> list[str]:
+    page.goto(f"https://www.instagram.com{profile_href.rstrip('/')}/reels/", wait_until="domcontentloaded")
+    page.wait_for_timeout(5000)
+    hrefs = page.locator("a[href*='/reel/']").evaluate_all("els => els.map(e => e.getAttribute('href'))")
+    return [f"https://www.instagram.com{h}" if h.startswith("/") else h for h in hrefs]
 
 
 def _select_instagram_original_crop(page: Page) -> None:
@@ -531,6 +555,7 @@ def _upload_instagram_reel(
     video_path: Path,
     caption: str,
     dry_run: bool = False,
+    on_commit=None,
 ) -> str:
     """Instagram Web pe Reel upload karta hai aur full share/processing complete hone par hi tab close karta hai."""
     if dry_run:
@@ -545,6 +570,12 @@ def _upload_instagram_reel(
             raise RuntimeError(
                 "Instagram logged-out hai. Pehle `python -m agents.publisher --login` chalao."
             )
+
+        profile_link = page.locator("a[href^='/'][role='link']:has(span:text-is('Profile'))")
+        profile_href = profile_link.first.get_attribute("href") if profile_link.count() else ""
+        before = _reel_links(page, profile_href) if profile_href else None
+        page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(3000)
 
         # Sidebar Create button
         page.locator("svg[aria-label='New post'], a:has-text('Create'), span:has-text('Create')").first.click(timeout=20000)
@@ -576,7 +607,7 @@ def _upload_instagram_reel(
 
         # Caption box (verified with hashtags + @mentions)
         caption_box = page.locator("div[aria-label='Write a caption...'], div[role='textbox']").first
-        verified_caption = _fill_instagram_caption(page, caption_box, caption)
+        _fill_instagram_caption(page, caption_box, caption)
         page.wait_for_timeout(800)
 
         if dry_run:
@@ -596,6 +627,8 @@ def _upload_instagram_reel(
             "div[role='dialog'] button:text-is('Share')"
         ).first
         share_btn.wait_for(state="visible", timeout=20000)
+        if on_commit:
+            on_commit()
         share_btn.click()
         print(f"[Publisher][IG] Uploading & processing Reel: {video_path.name} (waiting up to 5 min)...")
 
@@ -632,18 +665,10 @@ def _upload_instagram_reel(
             close_modal.first.click()
             page.wait_for_timeout(1500)
 
-        # Profile ke Reels tab se newest Reel URL uthao
-        profile_link = page.locator("a[href^='/'][role='link']:has(span:text-is('Profile'))")
         reel_url = ""
-        if profile_link.count() > 0:
-            profile_href = profile_link.first.get_attribute("href")
-            if profile_href:
-                page.goto(f"https://www.instagram.com{profile_href.rstrip('/')}/reels/", wait_until="domcontentloaded")
-                page.wait_for_timeout(5000)
-                first_reel = page.locator("a[href*='/reel/']").first
-                if first_reel.count() > 0:
-                    href = first_reel.get_attribute("href") or ""
-                    reel_url = f"https://www.instagram.com{href}" if href.startswith("/") else href
+        if before is not None:
+            new = [u for u in _reel_links(page, profile_href) if u not in before]
+            reel_url = new[0] if len(new) == 1 else ""
 
         print(f"[Publisher][IG] Published -> {reel_url}")
         return reel_url
@@ -865,126 +890,57 @@ def update_youtube_captions(
 
 
 
-def publish_campaign_clips(
-    pack_path: Path,
-    requested_platforms: list[str] | None = None,
-    profile_dir: Path = SOCIAL_PROFILE_DIR,
-    headless: bool = False,
-    dry_run: bool = False,
-) -> list[dict]:
-    """Submission pack ke saare clips target platforms par upload karke URLs save karta hai."""
+def publish_clips(manifest, clip_ids: list[str], platforms: list[str], quota, headless: bool = False,
+                  profile_dir: Path = SOCIAL_PROFILE_DIR) -> None:
+    """Upload each clip at most once per platform. State is saved before and after every click."""
     if not (profile_dir / "Default").exists():
-        raise FileNotFoundError(
-            "Social login nahi mila. Pehle `python -m agents.publisher --login` chalao."
-        )
-
-    pack = json.loads(pack_path.read_text(encoding="utf-8"))
-    clips = pack.get("clips") or []
-
-    # Guard: agar pack abhi tak GrowthStrategist se optimize nahi hua, toh pehle Gemini se upgrade karo
-    if not pack.get("growth_optimized") or not all(
-        c.get("youtube_description") and c.get("instagram_caption") for c in clips
-    ):
-        print("[Publisher] Pack abhi Gemini GrowthStrategist se optimized nahi hai — auto-optimizing now...")
-        from agents.growth_strategist import optimize_submission_pack
-
-        optimize_submission_pack(pack_path)
-        pack = json.loads(pack_path.read_text(encoding="utf-8"))
-        clips = pack.get("clips") or []
-
-    targets = _resolve_target_platforms(pack, requested_platforms)
-    if not targets:
-        print("[Publisher] Koi matching upload platform nahi mila.")
-        return []
-
-    clips = pack.get("clips") or []
-    # submission_pack uses "generated_shorts", but support both
-    if not clips:
-        clips = pack.get("generated_shorts") or []
-
-    out_path = pack_path.parent / "published_clips.json"
-    existing_by_file: dict[str, dict] = {}
-    if out_path.exists():
-        try:
-            for rec in json.loads(out_path.read_text(encoding="utf-8")):
-                existing_by_file[str(Path(rec.get("file", "")))] = rec
-        except Exception:
-            pass
-
-    yt_limit_hit = False
-
-    published_records: list[dict] = []
-
+        raise FileNotFoundError("No social login. Run `python -m agents.publisher --login`.")
+    todo = [(cid, p) for cid in clip_ids for p in platforms
+            if manifest.clips[cid]["publish"].get(p, {}).get("status") not in ("uploading", "unknown", "published")]
+    if not todo:
+        return
     with sync_playwright() as pw:
         context = pw.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=headless,
-            viewport={"width": 1280, "height": 900},
+            str(profile_dir), headless=headless, viewport={"width": 1280, "height": 900},
             ignore_default_args=["--enable-automation"],
             args=["--disable-blink-features=AutomationControlled"],
-            permissions=["clipboard-read", "clipboard-write"],
-        )
+            permissions=["clipboard-read", "clipboard-write"])
         try:
-            for clip in clips:
-                video_file = Path(clip["file"])
-                if not video_file.exists():
-                    print(f"[Publisher] Missing video file, skipping: {video_file}")
+            blocked: set[str] = set()
+            for cid, platform in todo:
+                if platform in blocked or not quota.allowed(platform):
+                    print(f"[Publisher] {platform} 24h limit reached; will retry on a later run.")
                     continue
+                clip = manifest.clips[cid]
+                record = clip["publish"][platform] = {"status": "failed", "url": ""}
 
-                yt_title = clip.get("youtube_title") or clip.get("title") or video_file.stem
-                yt_desc = clip.get("youtube_description") or clip.get("description") or yt_title
+                def commit(record=record, platform=platform):
+                    record["status"] = "uploading"
+                    manifest.save()
+                    quota.add(platform)
 
-                prev_urls = {
-                    k: v
-                    for k, v in (existing_by_file.get(str(video_file), {}).get("urls") or {}).items()
-                    if v and not str(v).startswith("dry-run://")
-                }
-                urls_by_platform: dict[str, str] = dict(prev_urls)
-
-                if "youtube" in targets and not yt_limit_hit:
-                    if urls_by_platform.get("youtube") and not dry_run:
-                        print(f"[Publisher][YT] Already published, skipping: {video_file.name}")
+                try:
+                    video = Path(clip["file"])
+                    if platform == "youtube":
+                        url = _upload_youtube_short(context, video, clip["copy"]["youtube_title"],
+                                                    clip["copy"]["youtube_description"], on_commit=commit)
                     else:
-                        try:
-                            urls_by_platform["youtube"] = _upload_youtube_short(
-                                context, video_file, yt_title, yt_desc, dry_run=dry_run
-                            )
-                        except Exception as e:
-                            print(f"[Publisher][YT] Upload failed for {video_file.name}: {e}")
-                            if "daily upload limit" in str(e).lower():
-                                yt_limit_hit = True
-                                print("[Publisher][YT] Daily limit hit — baaki clips ke liye YouTube skip kar raha hun.")
-
-                if "instagram" in targets:
-                    if urls_by_platform.get("instagram") and not dry_run:
-                        print(f"[Publisher][IG] Already published, skipping: {video_file.name}")
-                    else:
-                        try:
-                            ig_caption = _build_instagram_caption(clip, pack)
-                            urls_by_platform["instagram"] = _upload_instagram_reel(
-                                context, video_file, ig_caption, dry_run=dry_run
-                            )
-                        except Exception as e:
-                            print(f"[Publisher][IG] Upload failed for {video_file.name}: {e}")
-
-                published_records.append(
-                    {
-                        "file": str(video_file),
-                        "title": yt_title,
-                        "urls": urls_by_platform,
-                    }
-                )
+                        url = _upload_instagram_reel(context, video, clip["copy"]["instagram_caption"],
+                                                     on_commit=commit)
+                    record.update(status="published", url=url)
+                    if not url:
+                        print(f"[Publisher] Posted to {platform} but URL not captured; submit it by hand: {video.name}")
+                except Exception as e:
+                    # After the publish click we can't know if it went live: never auto re-upload.
+                    record["status"] = "unknown" if record["status"] == "uploading" else "failed"
+                    record["error"] = str(e)[:300]
+                    print(f"[Publisher] {platform} {record['status']}: {e}")
+                    if "daily upload limit" in str(e).lower():
+                        blocked.add(platform)
+                manifest.save()
                 time.sleep(3)
         finally:
             context.close()
-
-    out_path = pack_path.parent / "published_clips.json"
-    if not dry_run:
-        out_path.write_text(json.dumps(published_records, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"[Publisher] Saved published URLs -> {out_path}")
-    else:
-        print("[Publisher][DRY-RUN] Skipped writing published_clips.json.")
-    return published_records
 
 
 def main() -> None:
@@ -1011,8 +967,7 @@ def main() -> None:
         update_youtube_captions(args.pack, dry_run=args.dry_run)
         return
 
-    platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
-    publish_campaign_clips(args.pack, requested_platforms=platforms, dry_run=args.dry_run)
+    raise SystemExit("Publishing now runs through main.py so duplicates can be tracked.")
 
 
 if __name__ == "__main__":

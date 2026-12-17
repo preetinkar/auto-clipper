@@ -5,4 +5,5 @@ python-dotenv
 google-genai
 groq
 pydantic
-opencv-python
+# 4.x ships the Haar fallback and FaceDetectorYN
+opencv-python>=4.9,<5

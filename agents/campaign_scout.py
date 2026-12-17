@@ -138,6 +138,7 @@ class CampaignBrief(BaseModel):
     viability_score: int = 0
     viability_notes: str = ""
     skip_reason: str = ""
+    guideline_text: str = ""  # raw external rules, used by the compliance spec
 
 
 def _log(msg: str) -> None:
@@ -720,6 +721,7 @@ Classification rules:
         system_prompt="You extract strict, accurate campaign rules and geo restrictions into JSON.",
     )
     brief.campaign_url = campaign_url
+    brief.guideline_text = external_text[:12000]
     brief.external_guideline_links = list(dict.fromkeys(brief.external_guideline_links + guideline_links))
     brief.asset_links = list(dict.fromkeys([u for u in brief.asset_links if _is_useful_external_url(u)] + auto_assets))
     brief.drive_asset_links = [u for u in brief.asset_links if "drive.google.com" in u.lower()]
@@ -751,9 +753,11 @@ def scout_campaigns(
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
+            channel="chrome",
             headless=headless,
             viewport={"width": 1366, "height": 900},
         )
+        context.route("**/*", lambda r: r.abort() if r.request.resource_type in ("image", "media", "font") else r.continue_())
         page = context.pages[0] if context.pages else context.new_page()
         try:
             target_scan = 1 if campaign_url else max(scan_count, limit * 3)

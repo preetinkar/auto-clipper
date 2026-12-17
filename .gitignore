@@ -9,3 +9,4 @@ workspace/
 __pycache__/
 *.pyc
 processed*.txt
+models/

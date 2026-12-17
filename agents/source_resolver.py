@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -29,7 +30,7 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def _list_videos_in_dir(folder: Path, max_files: int = 5) -> list[Path]:
+def _list_videos_in_dir(folder: Path, max_files: int = 20) -> list[Path]:
     videos = [
         p
         for p in folder.rglob("*")
@@ -205,11 +206,6 @@ def _to_dropbox_direct_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), ""))
 
 
-def _pick_best_video_in_dir(folder: Path) -> Path | None:
-    vids = _list_videos_in_dir(folder, max_files=1)
-    return vids[0] if vids else None
-
-
 def _stream_download_url(url: str, work_dir: Path, label: str = "direct") -> Path:
     """HTTP streaming se video file ya folder ZIP download karta hai (Dropbox, direct .mp4, etc.)."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -237,7 +233,8 @@ def _stream_download_url(url: str, work_dir: Path, label: str = "direct") -> Pat
             target_path = work_dir / f"source{ext}"
 
         downloaded = 0
-        with open(target_path, "wb") as f:
+        part = target_path.with_name(target_path.name + ".part")
+        with open(part, "wb") as f:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -246,14 +243,21 @@ def _stream_download_url(url: str, work_dir: Path, label: str = "direct") -> Pat
                 if downloaded > MAX_DIRECT_DOWNLOAD_BYTES:
                     raise RuntimeError("Download size 1.5 GB safety cap cross kar gaya.")
                 f.write(chunk)
+        # A cut-off download must never be mistaken for a cached source.
+        if clen and downloaded != clen:
+            raise RuntimeError(f"Incomplete download ({downloaded}/{clen} bytes).")
+        part.replace(target_path)
 
     _log(f"[SourceResolver] Downloaded {downloaded / 1e6:.1f} MB -> {target_path.name}")
 
     if target_path.suffix.lower() == ".zip":
         extract_dir = work_dir / "extracted_assets"
-        extract_dir.mkdir(parents=True, exist_ok=True)
+        staging = work_dir / "extracting"
+        shutil.rmtree(staging, ignore_errors=True)
         with zipfile.ZipFile(target_path, "r") as zf:
-            zf.extractall(extract_dir)
+            zf.extractall(staging)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        staging.rename(extract_dir)
         target_path.unlink(missing_ok=True)  # zip delete karke space bachao
 
         best_vid = _pick_best_video_in_dir(extract_dir)

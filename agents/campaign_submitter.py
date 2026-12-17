@@ -181,8 +181,34 @@ def _submit_single_url(
         print("[Submitter] Final Submit button nahi mila.")
         return False
 
+    error_re = re.compile(r"already (been )?submitted|duplicate|invalid (link|url)|failed to submit|not eligible|something went wrong")
+    success_re = re.compile(r"submitted successfully|submission received|pending review|under review|clip submitted")
+
+    def body_text() -> str:
+        return " ".join(target_frame.locator("body").inner_text().lower().split())
+
+    # The page may already contain these words (rules, past submissions): only NEW ones count.
+    before = body_text()
+    errors_before = len(list(error_re.finditer(before)))
+    success_before = len(list(success_re.finditer(before)))
     confirm_btn.last.click()
-    page.wait_for_timeout(4000)
+    accepted = False
+    for _ in range(15):
+        page.wait_for_timeout(1000)
+        text = body_text()
+        errors = [m.group(0) for m in error_re.finditer(text)]
+        if len(errors) > errors_before:
+            found = errors[-1]
+            raise RuntimeError("duplicate: already submitted" if "submitted" in found or found == "duplicate"
+                               else f"Content Rewards rejected it: {found}")
+        if len(list(success_re.finditer(text))) > success_before or not url_input.first.is_visible():
+            accepted = True
+            break
+    if not accepted:
+        shot = ROOT / "work" / "submit_unconfirmed.png"
+        shot.parent.mkdir(exist_ok=True)
+        page.screenshot(path=str(shot))
+        raise RuntimeError(f"No confirmation from Content Rewards (see {shot}); will retry next run.")
     print(f"[Submitter] Submitted ({platform}) -> {post_url}")
     return True
 
