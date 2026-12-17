@@ -122,7 +122,7 @@ def generate(contents, schema: type[T] | None = None, *, models: list[str] | Non
         if _is_open(model):
             errors.append(f"{model}: cooling down")
             continue
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 out = _gemini(model, contents, schema, temperature, timeout_ms)
                 _reset(model)
@@ -137,9 +137,12 @@ def generate(contents, schema: type[T] | None = None, *, models: list[str] | Non
                 if "404" in err:
                     _trip(model, 3600)
                     break
+                if "timed out" in err or "DEADLINE" in err:
+                    _trip(model)
+                    break  # retrying a slow request just repeats the wait
                 if not _transient(err):
                     break  # bad request / schema problem: cooling down would not help
-                if attempt == 2:
+                if attempt == 1:
                     _trip(model)
                 else:
                     time.sleep(2 ** (attempt + 1) + random.random())

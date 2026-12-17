@@ -30,7 +30,8 @@ from agents.llm_router import LLMUnavailable
 from agents.publisher import publish_clips
 from agents.source_resolver import resolve_source
 from agents.state import Manifest, UploadLog, atomic_write, read_json
-from agents.visual_director import analyze_visual_directives, fetch_guideline_pdf, verify_rendered_clip
+from agents.visual_director import (analyze_visual_directives, fetch_guideline_pdf,
+                                    guideline_notes, verify_rendered_clip)
 
 ROOT = Path(__file__).resolve().parent
 WORK_DIR, OUTPUT_DIR = ROOT / "work", ROOT / "output"
@@ -45,13 +46,14 @@ def campaign_id(brief: dict) -> str:
     return m.group(1) if m else str(brief.get("campaign_id") or "campaign")
 
 
-def analyze_source(path: str, brief, spec, work_dir: Path, pdf) -> list[dict]:
+def analyze_source(path: str, brief, spec, work_dir: Path, guidance: str) -> list[dict]:
     """Vision and transcription run side by side; planning needs both."""
+    log(f"[Main] Analysing {Path(path).name} ...")
     info = media.probe(path)
     cache = work_dir / "cache" / media.fingerprint(path)
     cache.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(2) as pool:
-        directives_job = pool.submit(analyze_visual_directives, brief, path, cache, pdf)
+        directives_job = pool.submit(analyze_visual_directives, brief, path, cache, guidance)
         transcript_job = pool.submit(transcribe, path, info, cache, spec)
         directives, (words, sentences) = directives_job.result(), transcript_job.result()
     directives["add_captions"] = spec.captions_policy != "forbidden"
@@ -92,16 +94,58 @@ def render_and_check(cid: str, job: dict, brief: dict, out_dir: Path, work_dir: 
         path.unlink(missing_ok=True)
 
 
+def usable_sources(brief: dict, work_dir: Path) -> list[str]:
+    """Resolve footage, drop broken files, and try ONE fresh download to repair them."""
+    def resolve() -> list[Path]:
+        source = resolve_source(brief, work_dir)
+        found = source.get("video_paths") or [source.get("video_path")]
+        return sorted(Path(p) for p in found if p and Path(p).is_file())
+
+    paths = resolve()
+    bad = [p for p in paths if not media.is_complete(p)]
+    marker = work_dir / "redownload_tried.json"
+    signature = sorted(f"{p.name}:{p.stat().st_size}" for p in bad)
+    if bad and read_json(marker, None) != signature:
+        log(f"[Main] Broken/cut-off video(s): {[p.name for p in bad]}. Downloading again once...")
+        atomic_write(marker, signature)
+        aside = work_dir / "_broken"
+        shutil.rmtree(aside, ignore_errors=True)
+        aside.mkdir()
+        cached = [work_dir / n for n in ("extracted_assets", "drive_assets")] + list(work_dir.glob("source*.*"))
+        moved = [p for p in cached if p.exists()]
+        names = {p.name for p in paths}
+        for p in moved:
+            p.rename(aside / p.name)
+        try:
+            fresh = resolve()
+        except Exception as e:
+            log(f"[Main] Re-download failed: {e}")
+            fresh = []
+        if names <= {p.name for p in fresh}:  # never swap in different footage
+            paths = fresh
+        else:
+            for p in moved:
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+                (aside / p.name).rename(p)
+        bad = [p for p in paths if not media.is_complete(p)]
+    for p in bad:
+        log(f"[Main] Skipping broken source: {p.name}")
+    good = [str(p) for p in paths if p not in bad]
+    if not good:
+        raise RuntimeError("No complete video file to work with.")
+    return good
+
+
 def build_clips(brief: dict, spec, work_dir: Path, out_dir: Path, manifest: Manifest, max_clips: int) -> None:
-    source = resolve_source(brief, work_dir)
-    paths = sorted(p for p in (source.get("video_paths") or [source.get("video_path")]) if p and Path(p).is_file())
-    if not paths:
-        raise RuntimeError("Source resolver returned no video files.")
-    pdf = fetch_guideline_pdf(brief, work_dir)
+    paths = usable_sources(brief, work_dir)
+    guidance = guideline_notes(brief, work_dir, fetch_guideline_pdf(brief, work_dir))
 
     def safe_analyze(path):
         try:
-            return analyze_source(path, brief, spec, work_dir, pdf)
+            return analyze_source(path, brief, spec, work_dir, guidance)
         except Exception as e:
             log(f"[Main] Source {Path(path).name} skipped this run: {e}")
             return []

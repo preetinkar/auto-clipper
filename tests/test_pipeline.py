@@ -9,7 +9,7 @@ from unittest import mock
 os.environ.setdefault("NO_MODEL_DOWNLOAD", "1")
 os.environ.setdefault("VIDEO_ENCODER", "libx264")
 
-from agents import analyst, campaign_submitter, media, publisher, visual_director  # noqa: E402
+from agents import analyst, campaign_submitter, llm_router, media, publisher, visual_director  # noqa: E402
 from agents.compliance import ComplianceSpec, Term, enforce_caption, missing_spoken  # noqa: E402
 from agents.editor import render_clip  # noqa: E402
 from agents.framing import layout_for_shot  # noqa: E402
@@ -78,6 +78,29 @@ class Media(unittest.TestCase):
         self.assertEqual((probe["width"], probe["height"]), (1080, 1920))
         self.assertTrue(probe["has_audio"])
         self.assertAlmostEqual(probe["duration"], info["duration"], delta=0.2)
+
+    def test_cut_off_file_is_detected(self):
+        good = self.make("g.mp4", "640x360", audio=True, extra=["-movflags", "+faststart"])
+        self.assertTrue(media.is_complete(good))
+        data = good.read_bytes()
+        cut = self.tmp / "cut.mp4"
+        for keep in (0.2, 0.6, 0.95, 0.999):
+            cut.write_bytes(data[: int(len(data) * keep)])
+            self.assertFalse(media.is_complete(cut), keep)
+
+    def test_timeout_moves_to_the_next_model_at_once(self):
+        calls = []
+
+        def slow(model, *args):
+            calls.append(model)
+            if model == "a":
+                raise TimeoutError("The read operation timed out")
+            return "ok"
+        llm_router._open_until.clear()
+        with mock.patch.object(llm_router, "_gemini", side_effect=slow):
+            llm_router.generate("x", models=["a", "b"])
+        llm_router._open_until.clear()
+        self.assertEqual(calls, ["a", "b"])
 
     def test_landscape_without_audio(self):
         self.check(self.make("a b.mp4", "1280x720", audio=False))

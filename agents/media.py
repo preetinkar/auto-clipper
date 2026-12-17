@@ -39,6 +39,41 @@ def probe(path: str | Path) -> dict:
     }
 
 
+def _mp4_truncated(path: Path) -> bool:
+    """MP4/MOV boxes declare their size; a cut-off file is shorter than its mdat/moov claims."""
+    total, offset, seen = path.stat().st_size, 0, set()
+    with path.open("rb") as f:
+        while offset + 8 <= total:
+            f.seek(offset)
+            head = f.read(16)
+            size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+            if size == 1:
+                size = int.from_bytes(head[8:16], "big")
+            elif size == 0:
+                size = total - offset
+            seen.add(kind)
+            if kind in (b"mdat", b"moov") and offset + size > total:
+                return True
+            if size < 8:
+                break
+            offset += size
+    return not {b"mdat", b"moov"} <= seen
+
+
+def is_complete(path: str | Path) -> bool:
+    """False for cut-off or broken video files."""
+    path = Path(path)
+    if path.suffix.lower() in (".mp4", ".mov", ".m4v") and _mp4_truncated(path):
+        return False
+    try:
+        p = subprocess.run(["ffmpeg", "-v", "error", "-sseof", "-3", "-i", str(path), "-map", "0:v:0",
+                            "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300)
+    except subprocess.TimeoutExpired:
+        return False
+    return p.returncode == 0 and "partial file" not in p.stderr
+
+
 def fingerprint(path: str | Path) -> str:
     """Cheap content hash (size + first/last MB) used as a cache key."""
     p = Path(path)
